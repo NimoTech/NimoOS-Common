@@ -461,3 +461,42 @@ func TestDoBaseURLWinsOverURLFile(t *testing.T) {
 		t.Fatalf("BaseURL ignored: %v", err)
 	}
 }
+
+// A 400 with an error_code other than invalid_budget is still
+// ErrInvalidRequest, but keeps the code for the logs (R51); a 400 without
+// one is the bare sentinel.
+func TestSendKeepsRejectionCode(t *testing.T) {
+	cases := []struct {
+		name, body, code string
+		want             error
+	}{
+		{"npu cap", `{"success":4000,"error_code":"npu_not_placeable"}`, "npu_not_placeable", ErrInvalidRequest},
+		{"unknown device", `{"success":4000,"message":"x","error_code":"unknown_device"}`, "unknown_device", ErrInvalidRequest},
+		{"invalid budget", `{"success":4000,"error_code":"invalid_budget"}`, "invalid_budget", ErrBudgetRejected},
+		{"no code", `{"success":4000}`, "", ErrInvalidRequest},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer srv.Close()
+			c, _ := testClient(t, srv.URL)
+			_, _, err := c.send(context.Background(), http.MethodPut, "/v1/resources/placements/test/g", map[string]any{"a": 1})
+			if !errors.Is(err, tc.want) || errors.Is(err, ErrUnavailable) {
+				t.Fatalf("err = %v, want %v and not ErrUnavailable", err, tc.want)
+			}
+			if got := rejectionCode(err); got != tc.code {
+				t.Fatalf("rejectionCode = %q, want %q", got, tc.code)
+			}
+			if tc.want == ErrInvalidRequest && tc.code != "" && !strings.Contains(err.Error(), tc.code) {
+				t.Fatalf("error text %q does not name the code", err.Error())
+			}
+		})
+	}
+	if rejectionCode(nil) != "" || rejectionCode(errTransient) != "" {
+		t.Fatal("rejectionCode of a non-400 error must be empty")
+	}
+}

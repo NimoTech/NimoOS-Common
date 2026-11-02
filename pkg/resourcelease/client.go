@@ -38,6 +38,9 @@ type Client struct {
 	keep  map[string]HandoffEntry
 	holds map[*hold]struct{}
 
+	// placements holds the Placement handles Close unregisters.
+	placements map[*Placement]struct{}
+
 	// handoffMu serialises the handoff file operations. handoffProcessed:
 	// ReleaseHandoff took over the file a previous process left;
 	// handoffWritten: Close wrote this process' own file.
@@ -541,7 +544,8 @@ func (a *acquireRun) failed(err error, what string) Result {
 	case errors.Is(err, ErrBudgetRejected):
 		return rejectedResult(a.r, CodeInvalidBudget, err)
 	case errors.Is(err, ErrInvalidRequest):
-		a.c.logger().Error("resource lease request rejected", zap.String("task", a.r.Task), zap.Error(err))
+		a.c.logger().Error("resource lease request rejected", zap.String("task", a.r.Task),
+			zap.String("error_code", rejectionCode(err)), zap.Error(err))
 		return rejectedResult(a.r, CodeInvalidRequest, err)
 	case a.closing():
 		return failOpenResult(a.r, ReasonClosed, ErrClosed)

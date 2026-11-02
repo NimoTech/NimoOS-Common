@@ -368,3 +368,144 @@ func TestFakeCoreRejectsWhatTheCoreRejects(t *testing.T) {
 		}
 	}
 }
+
+func placementBody(over map[string]any) map[string]any {
+	b := map[string]any{
+		"pid": 1234, "tier": "auto_batch", "active": true, "weight": "high",
+		"caps":      []string{"gpu.0", "gpu.1", "cpu"},
+		"estimates": map[string]any{"gpu.0": map[string]any{"ram_mb": 3000, "vram_mb": 0}, "cpu": map[string]any{"ram_mb": 3000, "vram_mb": 0}},
+		"current":   "gpu.0", "no_cpu_when_gpu": true, "shared_with": "",
+	}
+	for k, v := range over {
+		if v == nil {
+			delete(b, k)
+		} else {
+			b[k] = v
+		}
+	}
+	return b
+}
+
+func TestFakeCorePlacementValidation(t *testing.T) {
+	f := New(t)
+	const p = "/v1/resources/placements/parser/parser-video"
+	for name, tc := range map[string]struct {
+		body map[string]any
+		code string
+	}{
+		"unknown field":          {body: placementBody(map[string]any{"bogus": 1})},
+		"unknown estimate field": {body: placementBody(map[string]any{"estimates": map[string]any{"cpu": map[string]any{"ram_mb": 1, "gpu_mb": 2}}})},
+		"weight":                 {body: placementBody(map[string]any{"weight": "medium"})},
+		"weight missing":         {body: placementBody(map[string]any{"weight": nil})},
+		"npu cap":                {body: placementBody(map[string]any{"caps": []string{"npu.0", "cpu"}, "estimates": map[string]any{}}), code: "npu_not_placeable"},
+		"bad cap":                {body: placementBody(map[string]any{"caps": []string{"gpu.x"}, "estimates": map[string]any{}})},
+		"estimate not in caps":   {body: placementBody(map[string]any{"caps": []string{"cpu"}})},
+		"tier":                   {body: placementBody(map[string]any{"tier": "urgent"})},
+	} {
+		r := call(t, f, http.MethodPut, p, tc.body)
+		if r.status != http.StatusBadRequest || r.env["success"] != 4000.0 {
+			t.Fatalf("%s: PUT = %+v, want 400", name, r)
+		}
+		if tc.code != "" && r.env["error_code"] != tc.code {
+			t.Fatalf("%s: error_code %v, want %s", name, r.env["error_code"], tc.code)
+		}
+	}
+	if f.Placement("parser", "parser-video").Registered {
+		t.Fatal("a refused PUT registered the group")
+	}
+	if r := call(t, f, http.MethodGet, p+"?wait_for=change&generation=0&wait_ms=0", nil); r.status != http.StatusNotFound {
+		t.Fatalf("GET of an unknown group = %+v, want 404", r)
+	}
+
+	r := call(t, f, http.MethodPut, p, placementBody(nil))
+	if r.status != 200 || r.data["device"] != "gpu.0" || r.data["generation"] != 1.0 || r.data["reason"] != "standard" ||
+		r.data["client"] != "parser" || r.data["group"] != "parser-video" || r.data["break_before_make"] != false {
+		t.Fatalf("PUT = %+v", r)
+	}
+	if _, err := time.Parse(time.RFC3339, r.data["since"].(string)); err != nil {
+		t.Fatalf("since %v: %v", r.data["since"], err)
+	}
+	if again := call(t, f, http.MethodPut, p, placementBody(nil)); again.data["generation"] != 1.0 {
+		t.Fatalf("re-registration changed the generation: %+v", again)
+	}
+	info := f.Placement("parser", "parser-video")
+	if !info.Registered || info.Body["weight"] != "high" || info.Assignment.Generation != 1 {
+		t.Fatalf("Placement = %+v", info)
+	}
+
+	// A different generation answers at once; the current one long-polls
+	// until AssignPlacement.
+	if r := call(t, f, http.MethodGet, p+"?wait_for=change&generation=0&wait_ms=30000", nil); r.status != 200 || r.data["generation"] != 1.0 {
+		t.Fatalf("GET generation=0 = %+v", r)
+	}
+	done := make(chan reply, 1)
+	go func() { done <- call(t, f, http.MethodGet, p+"?wait_for=change&generation=1&wait_ms=30000", nil) }()
+	select {
+	case r := <-done:
+		t.Fatalf("GET of the current generation answered at once: %+v", r)
+	case <-time.After(100 * time.Millisecond):
+	}
+	if gen := f.AssignPlacement("parser", "parser-video", "gpu.1", "efficient"); gen != 2 {
+		t.Fatalf("AssignPlacement = %d", gen)
+	}
+	select {
+	case r := <-done:
+		if r.data["generation"] != 2.0 || r.data["device"] != "gpu.1" || r.data["reason"] != "efficient" {
+			t.Fatalf("long-poll answer %+v", r)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("long-poll not woken by AssignPlacement")
+	}
+	if r := call(t, f, http.MethodGet, p+"?wait_for=change&generation=2&wait_ms=50", nil); r.status != 200 || r.data["generation"] != 2.0 {
+		t.Fatalf("timed-out long-poll = %+v", r)
+	}
+
+	ack := map[string]any{"generation": 2, "device": "gpu.1", "ok": true, "error": "", "boundary_wait_ms": 800,
+		"load_ms": 6200, "pause_ms": 0, "total_ms": 7300, "first_compile": false}
+	bad := map[string]any{"generation": 2, "device": "gpu.1", "ok": true, "load_s": 6}
+	if r := call(t, f, http.MethodPost, p+"/ack", bad); r.status != http.StatusBadRequest {
+		t.Fatalf("ack with an unknown field = %+v", r)
+	}
+	if r := call(t, f, http.MethodPost, p+"/ack", ack); r.status != 200 || r.data["generation"] != 2.0 {
+		t.Fatalf("ack = %+v", r)
+	}
+	if acks := f.Placement("parser", "parser-video").Acks; len(acks) != 1 || acks[0]["load_ms"] != 6200.0 {
+		t.Fatalf("acks %+v", acks)
+	}
+
+	if r := call(t, f, http.MethodDelete, p, nil); r.status != http.StatusNoContent {
+		t.Fatalf("DELETE = %+v", r)
+	}
+	if r := call(t, f, http.MethodDelete, p, nil); r.status != http.StatusNotFound {
+		t.Fatalf("second DELETE = %+v", r)
+	}
+	if r := call(t, f, http.MethodPost, p+"/ack", ack); r.status != http.StatusNotFound {
+		t.Fatalf("ack of a deleted group = %+v", r)
+	}
+
+	f.PlacementsUnsupported(true)
+	if r := call(t, f, http.MethodPut, p, placementBody(nil)); r.status != http.StatusNotFound {
+		t.Fatalf("PUT on an old core = %+v, want 404", r)
+	}
+}
+
+func TestFakeCoreDown(t *testing.T) {
+	f := New(t)
+	f.Down(true)
+	b, _ := os.ReadFile(f.URLFile)
+	u := strings.TrimSpace(string(b))
+	if u == f.URL {
+		t.Fatal("Down did not rewrite the url file")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, u+"/v1/resources/leases/1-fake", nil)
+	if resp, err := http.DefaultClient.Do(req); err == nil {
+		resp.Body.Close()
+		t.Fatal("the down address answered")
+	}
+	f.Down(false)
+	if b, _ := os.ReadFile(f.URLFile); strings.TrimSpace(string(b)) != f.URL {
+		t.Fatalf("Down(false) left %q", b)
+	}
+}

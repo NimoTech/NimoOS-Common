@@ -1,0 +1,56 @@
+{
+  "schema": 1,
+  "source": "frozen placement wire interface of dynamic allocation phase 3B1; shared byte for byte by the Go SDK (NimoOS-Common pkg/resourcelease/testdata) and the Python SDK (Parser tests/fixtures/resource_sdk); durations on the wire are integer milliseconds",
+  "register": [
+    {"name": "parser-video", "client": "parser",
+     "spec": {"group": "parser-video", "weight": "high", "caps": ["gpu.0", "gpu.1", "cpu"],
+              "estimates": {"gpu.0": {"ram_mb": 3000, "vram_mb": 0}, "gpu.1": {"ram_mb": 256, "vram_mb": 3000}, "cpu": {"ram_mb": 3000, "vram_mb": 0}},
+              "no_cpu_when_gpu": true, "local_default": "gpu.0"},
+     "state": {"pid": 1234, "tier": "auto_batch", "active": true, "current": "gpu.0", "shared_with": ""},
+     "method": "PUT", "path": "/v1/resources/placements/parser/parser-video",
+     "body": {"pid": 1234, "tier": "auto_batch", "active": true, "weight": "high", "caps": ["gpu.0", "gpu.1", "cpu"],
+              "estimates": {"gpu.0": {"ram_mb": 3000, "vram_mb": 0}, "gpu.1": {"ram_mb": 256, "vram_mb": 3000}, "cpu": {"ram_mb": 3000, "vram_mb": 0}},
+              "current": "gpu.0", "no_cpu_when_gpu": true, "shared_with": ""}},
+    {"name": "photos-ingest", "client": "photos",
+     "spec": {"group": "photos-ingest", "weight": "low", "caps": ["gpu.0", "gpu.1", "cpu"],
+              "estimates": {"gpu.0": {"ram_mb": 2200, "vram_mb": 0}, "gpu.1": {"ram_mb": 300, "vram_mb": 2000}, "cpu": {"ram_mb": 2200, "vram_mb": 0}},
+              "no_cpu_when_gpu": false, "local_default": "cpu"},
+     "state": {"pid": 2345, "tier": "auto_batch", "active": false, "current": "", "shared_with": ""},
+     "method": "PUT", "path": "/v1/resources/placements/photos/photos-ingest",
+     "body": {"pid": 2345, "tier": "auto_batch", "active": false, "weight": "low", "caps": ["gpu.0", "gpu.1", "cpu"],
+              "estimates": {"gpu.0": {"ram_mb": 2200, "vram_mb": 0}, "gpu.1": {"ram_mb": 300, "vram_mb": 2000}, "cpu": {"ram_mb": 2200, "vram_mb": 0}},
+              "current": "", "no_cpu_when_gpu": false, "shared_with": ""}}
+  ],
+  "assignment": [
+    {"name": "parser-video standard", "client": "parser", "group": "parser-video",
+     "data": {"client": "parser", "group": "parser-video", "device": "gpu.0", "pci": "0000:00:02.0",
+              "generation": 7, "reason": "standard", "break_before_make": false, "since": "2026-10-30T10:00:00Z"}},
+    {"name": "photos-ingest waiting igpu", "client": "photos", "group": "photos-ingest",
+     "data": {"client": "photos", "group": "photos-ingest", "device": "", "pci": "",
+              "generation": 9, "reason": "waiting_igpu", "break_before_make": true, "since": "2026-10-30T10:05:00Z"}}
+  ],
+  "poll": [
+    {"name": "parser-video after generation 7", "client": "parser", "group": "parser-video", "generation": 7,
+     "method": "GET", "path": "/v1/resources/placements/parser/parser-video", "query": "wait_for=change&generation=7&wait_ms=30000"}
+  ],
+  "ack": [
+    {"name": "parser-video moved", "client": "parser", "group": "parser-video",
+     "report": {"generation": 7, "device": "gpu.0", "ok": true, "error": "",
+                "boundary_wait_ms": 800, "load_ms": 6200, "pause_ms": 0, "total_ms": 7300, "first_compile": false},
+     "method": "POST", "path": "/v1/resources/placements/parser/parser-video/ack",
+     "body": {"generation": 7, "device": "gpu.0", "ok": true, "error": "",
+              "boundary_wait_ms": 800, "load_ms": 6200, "pause_ms": 0, "total_ms": 7300, "first_compile": false}},
+    {"name": "photos-ingest load failed", "client": "photos", "group": "photos-ingest",
+     "report": {"generation": 9, "device": "gpu.1", "ok": false, "error": "load failed: out of device memory",
+                "boundary_wait_ms": 1200, "load_ms": 15000, "pause_ms": 0, "total_ms": 16300, "first_compile": true},
+     "method": "POST", "path": "/v1/resources/placements/photos/photos-ingest/ack",
+     "body": {"generation": 9, "device": "gpu.1", "ok": false, "error": "load failed: out of device memory",
+              "boundary_wait_ms": 1200, "load_ms": 15000, "pause_ms": 0, "total_ms": 16300, "first_compile": true}}
+  ],
+  "delete": [
+    {"name": "parser-video", "client": "parser", "group": "parser-video",
+     "method": "DELETE", "path": "/v1/resources/placements/parser/parser-video", "body": null},
+    {"name": "photos-ingest", "client": "photos", "group": "photos-ingest",
+     "method": "DELETE", "path": "/v1/resources/placements/photos/photos-ingest", "body": null}
+  ]
+}

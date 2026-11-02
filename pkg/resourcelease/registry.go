@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"sort"
+	"sync"
 	"time"
 
 	"go.uber.org/zap"
@@ -63,7 +64,8 @@ type closeResult struct {
 }
 
 // Close releases every registered lease except the KeepOnClose ones within
-// Options.CloseTimeout. It is idempotent; later calls return an empty report.
+// Options.CloseTimeout, and unregisters every Placement of the client. It
+// is idempotent; later calls return an empty report.
 //
 // Close stops new Acquire calls (they fail open with ReasonClosed, and a
 // grant that arrives afterwards is deleted at once), ends pending queued
@@ -87,8 +89,8 @@ func (c *Client) Close(ctx context.Context) CloseReport {
 	// either registered before (and in the snapshot) or refused by register
 	// (and released by its Acquire).
 	c.closed = true
-	leases, keep, holds := c.leases, c.keep, c.holds
-	c.leases, c.keep, c.holds = map[string]*Lease{}, nil, nil
+	leases, keep, holds, placements := c.leases, c.keep, c.holds, c.placements
+	c.leases, c.keep, c.holds, c.placements = map[string]*Lease{}, nil, nil, nil
 	c.mu.Unlock()
 	if c.closeCancel != nil {
 		c.closeCancel(ErrClosed)
@@ -104,6 +106,22 @@ func (c *Client) Close(ctx context.Context) CloseReport {
 	for h := range holds {
 		h.cancel()
 	}
+
+	// Placements are unregistered alongside the leases, under the same
+	// deadline.
+	var pwg sync.WaitGroup
+	for p := range placements {
+		pwg.Add(1)
+		go func(p *Placement) {
+			defer pwg.Done()
+			p.shutdown(dctx)
+		}(p)
+	}
+	placementsDone := make(chan struct{})
+	go func() {
+		pwg.Wait()
+		close(placementsDone)
+	}()
 
 	var rep CloseReport
 	for id := range keep {
@@ -168,6 +186,10 @@ collect:
 	}
 	for id := range pending {
 		rep.Failed = append(rep.Failed, id)
+	}
+	select {
+	case <-placementsDone:
+	case <-dctx.Done():
 	}
 	sort.Strings(rep.Released)
 	sort.Strings(rep.Failed)

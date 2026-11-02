@@ -216,6 +216,7 @@ func encodeBody(body any) ([]byte, error) {
 // for 204, and otherwise one of:
 //
 //	400 error_code=invalid_budget   ErrBudgetRejected
+//	400 with another error_code     ErrInvalidRequest keeping the code (rejectionCode)
 //	other 400                       ErrInvalidRequest
 //	404 + 90002                     ErrLeaseGone
 //	other 404                       ErrNotFound
@@ -262,10 +263,13 @@ func (c *Client) send(ctx context.Context, method, path string, body any) (json.
 			Code string `json:"error_code"`
 		}
 		_ = json.NewDecoder(io.LimitReader(resp.Body, errorBodyLimit)).Decode(&rejection)
-		if rejection.Code == string(CodeInvalidBudget) {
+		switch rejection.Code {
+		case string(CodeInvalidBudget):
 			return nil, false, ErrBudgetRejected
+		case "":
+			return nil, false, ErrInvalidRequest
 		}
-		return nil, false, ErrInvalidRequest
+		return nil, false, &rejectionError{code: rejection.Code}
 	case resp.StatusCode >= 400:
 		var e envelope
 		_ = json.NewDecoder(io.LimitReader(resp.Body, errorBodyLimit)).Decode(&e)
@@ -290,6 +294,31 @@ func (c *Client) send(ctx context.Context, method, path string, body any) (json.
 		return nil, false, fmt.Errorf("%w: bad response envelope", ErrUnavailable)
 	}
 	return e.Data, false, nil
+}
+
+// rejectionError is a 400 answer with an error_code other than
+// invalid_budget (e.g. npu_not_placeable, unknown_device): it is
+// ErrInvalidRequest and keeps the code for the logs.
+type rejectionError struct{ code string }
+
+func (e *rejectionError) Error() string {
+	return ErrInvalidRequest.Error() + " (error_code " + e.code + ")"
+}
+
+func (e *rejectionError) Unwrap() error { return ErrInvalidRequest }
+
+// rejectionCode is the error_code of a 400 answer: invalid_budget for
+// ErrBudgetRejected, the core's code of an ErrInvalidRequest that carried
+// one, "" otherwise.
+func rejectionCode(err error) string {
+	var re *rejectionError
+	switch {
+	case errors.As(err, &re):
+		return re.code
+	case errors.Is(err, ErrBudgetRejected):
+		return string(CodeInvalidBudget)
+	}
+	return ""
 }
 
 // do sends one lease request and decodes the lease of the answer: a

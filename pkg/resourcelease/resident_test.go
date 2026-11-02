@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -614,5 +615,85 @@ func TestWatchReleaseStopsOnClose(t *testing.T) {
 	}
 	if indexOf(f.Requests(), deleteOf(l.ID)) >= 0 {
 		t.Fatal("kept lease deleted")
+	}
+}
+
+func moveReq(device string) rl.Request {
+	return rl.Request{Task: "model:clip_visual", Class: rl.ClassMemory, Priority: 1, Tier: rl.TierAutoBatch,
+		Kind: rl.KindResident, Workload: "resident:clip_visual", Devices: []string{device}, PID: 4242,
+		EstRAMMB: 300, EstVRAMMB: 2000, MaxWait: 30 * time.Second}
+}
+
+func TestCompleteMoveTransfersKeepAndReleasesOld(t *testing.T) {
+	f := leasetest.New(t)
+	opts := handoffOpts(t, f)
+	c := newClient(t, opts)
+
+	res := c.Acquire(context.Background(), moveReq("gpu.0"))
+	if res.Outcome != rl.OutcomeHeld {
+		t.Fatalf("old acquire %+v", res)
+	}
+	old := res.Lease
+	c.KeepOnClose(old)
+	res = c.Acquire(context.Background(), moveReq("gpu.1"))
+	if res.Outcome != rl.OutcomeHeld || res.Lease.Device != "gpu.1" {
+		t.Fatalf("moved acquire %+v", res)
+	}
+	moved := res.Lease
+	if b := posts(f)[1].Body; b["already_loaded"] != nil || b["allow_fallback"] != true {
+		t.Fatalf("the move lease is a plain admission, got %v", b)
+	}
+
+	c.CompleteMove(context.Background(), old, moved)
+	eventually(t, 2*time.Second, func() bool {
+		s, _ := old.Snapshot()
+		return s == rl.StateReleased && indexOf(f.Requests(), deleteOf(old.ID)) >= 0
+	}, "old lease not released")
+	if !moved.Usable() || indexOf(f.Requests(), deleteOf(moved.ID)) >= 0 {
+		t.Fatal("moved lease touched")
+	}
+
+	rep := c.Close(context.Background())
+	if !reflect.DeepEqual(rep.Kept, []string{moved.ID}) || len(rep.Released) != 0 {
+		t.Fatalf("close report %+v, want only %s kept", rep, moved.ID)
+	}
+	doc := readHandoffDoc(t, opts.HandoffFile)
+	want := []rl.HandoffEntry{{ID: moved.ID, Workload: "resident:clip_visual", PID: 4242, Device: "gpu.1"}}
+	if !reflect.DeepEqual(doc.Leases, want) {
+		t.Fatalf("handoff leases %+v, want %+v", doc.Leases, want)
+	}
+}
+
+func TestCompleteMoveWithoutKeep(t *testing.T) {
+	f := leasetest.New(t)
+	c := newClient(t, photosOpts(f))
+	old := c.Acquire(context.Background(), moveReq("gpu.0")).Lease
+	moved := c.Acquire(context.Background(), moveReq("gpu.1")).Lease
+
+	c.CompleteMove(context.Background(), old, moved)
+	eventually(t, 2*time.Second, func() bool { return indexOf(f.Requests(), deleteOf(old.ID)) >= 0 }, "old lease not released")
+	rep := c.Close(context.Background())
+	if len(rep.Kept) != 0 || !reflect.DeepEqual(rep.Released, []string{moved.ID}) {
+		t.Fatalf("close report %+v: an unkept old lease must not make the moved one kept", rep)
+	}
+
+	// A fail-open move (core unreachable when the new device was requested)
+	// still releases the old lease; same lease or nil leases are no-ops.
+	f2 := leasetest.New(t)
+	c2 := newClient(t, photosOpts(f2))
+	old2 := c2.Acquire(context.Background(), moveReq("gpu.0")).Lease
+	c2.KeepOnClose(old2)
+	c2.CompleteMove(context.Background(), old2, &rl.Lease{Device: "gpu.1", State: rl.StateHeld, FailOpen: true})
+	eventually(t, 2*time.Second, func() bool { return indexOf(f2.Requests(), deleteOf(old2.ID)) >= 0 }, "old lease not released after a fail-open move")
+	n := len(f2.Requests())
+	c2.CompleteMove(context.Background(), nil, nil)
+	moved2 := c2.Acquire(context.Background(), moveReq("gpu.1")).Lease
+	c2.CompleteMove(context.Background(), moved2, moved2)
+	time.Sleep(50 * time.Millisecond)
+	if reqs := f2.Requests(); len(reqs) != n+1 || !moved2.Usable() {
+		t.Fatalf("no-op moves sent %+v", reqs[n:])
+	}
+	if rep := c2.Close(context.Background()); len(rep.Kept) != 0 {
+		t.Fatalf("the keep mark of a fail-open move survived: %+v", rep)
 	}
 }

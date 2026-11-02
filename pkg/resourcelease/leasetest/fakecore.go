@@ -1,10 +1,12 @@
 // Package leasetest provides an in-process fake of the core resource
-// scheduler (/v1/resources/leases) for tests of resourcelease clients.
+// scheduler (/v1/resources/leases and /v1/resources/placements) for tests
+// of resourcelease clients.
 package leasetest
 
 import (
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -49,7 +51,8 @@ type fakeLease struct {
 //	POST   /v1/resources/leases/{id}/heartbeat -> 200 envelope
 //	DELETE /v1/resources/leases/{id}           -> 204
 //
-// Unknown ids answer 404 {"success":90002}. Lease ids look like "<n>-fake".
+// Unknown ids answer 404 {"success":90002}. The placement routes are those
+// of the core (see servePlacement). Lease ids look like "<n>-fake".
 // A POST body the core would refuse (priority outside 0..2, empty
 // device_pref, a resident without pid, an unknown class/kind/tier, ...)
 // answers 400 {"success":4000} like the core; budgets are not checked.
@@ -71,6 +74,9 @@ type FakeCore struct {
 	hang      time.Duration
 	holdPost  bool
 	respond   func(r Recorded) (status int, body any, handled bool)
+
+	placements    map[string]*fakePlacement // by "<client>/<group>"
+	placementsOff bool
 }
 
 // New starts a fake core, writes its URL to <t.TempDir()>/nimoos.url and
@@ -78,9 +84,10 @@ type FakeCore struct {
 func New(t testing.TB) *FakeCore {
 	t.Helper()
 	f := &FakeCore{
-		done:    make(chan struct{}),
-		changed: make(chan struct{}),
-		leases:  map[string]*fakeLease{},
+		done:       make(chan struct{}),
+		changed:    make(chan struct{}),
+		leases:     map[string]*fakeLease{},
+		placements: map[string]*fakePlacement{},
 	}
 	f.srv = httptest.NewServer(http.HandlerFunc(f.serve))
 	f.URL = f.srv.URL
@@ -230,6 +237,8 @@ func (f *FakeCore) serve(w http.ResponseWriter, r *http.Request) {
 	}
 
 	switch {
+	case strings.HasPrefix(rec.Path, resourcelease.PlacementsPath+"/"):
+		f.servePlacement(w, r, rec, raw)
 	case r.Method == http.MethodPost && rec.Path == leasesPath:
 		f.create(w, r, rec)
 	case strings.HasPrefix(rec.Path, leasesPath+"/"):
@@ -512,4 +521,368 @@ func writeJSON(w http.ResponseWriter, status int, body any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_, _ = w.Write(b)
+}
+
+// fakePlacement is one placement group: its last registration and the
+// assignment the fake core hands out.
+type fakePlacement struct {
+	registered bool
+	body       map[string]any
+	assignment resourcelease.Assignment
+	acks       []map[string]any
+}
+
+// PlacementInfo is what the fake core knows about a placement group.
+type PlacementInfo struct {
+	Registered bool
+	Body       map[string]any // last accepted PUT body
+	Assignment resourcelease.Assignment
+	Acks       []map[string]any // accepted ack bodies, in order
+}
+
+// Placement returns what the fake core knows about client/group.
+func (f *FakeCore) Placement(client, group string) PlacementInfo {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	fp, ok := f.placements[client+"/"+group]
+	if !ok {
+		return PlacementInfo{}
+	}
+	acks := make([]map[string]any, len(fp.acks))
+	copy(acks, fp.acks)
+	return PlacementInfo{Registered: fp.registered, Body: fp.body, Assignment: fp.assignment, Acks: acks}
+}
+
+// AssignPlacement gives client/group a new assignment (the next
+// generation, since now, no PCI, break_before_make false), wakes its
+// long-polls and returns the generation. It may be called before the group
+// registers: the registration then answers this assignment.
+func (f *FakeCore) AssignPlacement(client, group, device, reason string) int64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	fp := f.placementLocked(client, group)
+	fp.assignment = resourcelease.Assignment{
+		Client: client, Group: group, Device: device, Reason: reason,
+		Generation: fp.assignment.Generation + 1, Since: time.Now().UTC().Truncate(time.Second),
+	}
+	f.notifyLocked()
+	return fp.assignment.Generation
+}
+
+// SetPlacement sets the assignment of client/group as given (generation
+// included) and wakes its long-polls.
+func (f *FakeCore) SetPlacement(client, group string, a resourcelease.Assignment) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.placementLocked(client, group).assignment = a
+	f.notifyLocked()
+}
+
+// DropPlacement makes the fake core forget the registration of
+// client/group, as a core restart does: later GET/ack answer 404 (a pending
+// long-poll too); the assignment is kept for the next registration.
+func (f *FakeCore) DropPlacement(client, group string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if fp, ok := f.placements[client+"/"+group]; ok {
+		fp.registered = false
+		f.notifyLocked()
+	}
+}
+
+// PlacementsUnsupported makes every placement route answer a plain 404 like
+// an older core without them.
+func (f *FakeCore) PlacementsUnsupported(on bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.placementsOff = on
+}
+
+// Down simulates an unreachable core: on rewrites URLFile to an address
+// nobody listens on and cuts every open connection (pending long-polls
+// fail); off writes the server's URL back. BaseURL clients are not affected
+// by the rewrite.
+func (f *FakeCore) Down(on bool) {
+	u := f.URL
+	if on {
+		u = "http://" + deadAddr()
+	}
+	_ = os.WriteFile(f.URLFile, []byte(u+"\n"), 0o644)
+	if on {
+		f.srv.CloseClientConnections()
+	}
+}
+
+// deadAddr is a loopback address that was just free.
+func deadAddr() string {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return "127.0.0.1:1"
+	}
+	addr := l.Addr().String()
+	_ = l.Close()
+	return addr
+}
+
+// placementLocked returns (creating) the entry of client/group; f.mu held.
+func (f *FakeCore) placementLocked(client, group string) *fakePlacement {
+	key := client + "/" + group
+	fp, ok := f.placements[key]
+	if !ok {
+		fp = &fakePlacement{}
+		f.placements[key] = fp
+	}
+	return fp
+}
+
+// servePlacement speaks the core's placement routes:
+//
+//	PUT    /v1/resources/placements/{client}/{group}      -> 200 envelope, the assignment
+//	GET    .../{client}/{group}?wait_for=change&generation=N&wait_ms=W
+//	                                                       -> 200 envelope; long-polls while the generation is N
+//	POST   .../{client}/{group}/ack                        -> 200 envelope, the assignment
+//	DELETE .../{client}/{group}                            -> 204
+//
+// A body the core refuses answers 400 {"success":4000}: unknown fields,
+// weight outside high/low/light, a cap that is neither "cpu" nor "gpu.N"
+// (an NPU cap with error_code npu_not_placeable), an estimate for a device
+// outside caps, an unknown tier. Any gpu.N is accepted (the core checks it
+// against its device snapshot). The first registration of a group without
+// an assignment gets generation 1 on caps[0] (reason standard). An
+// unregistered group answers GET/ack/DELETE with 404.
+func (f *FakeCore) servePlacement(w http.ResponseWriter, r *http.Request, rec Recorded, raw []byte) {
+	f.mu.Lock()
+	off := f.placementsOff
+	f.mu.Unlock()
+	rest := strings.Split(strings.TrimPrefix(rec.Path, resourcelease.PlacementsPath+"/"), "/")
+	ack := len(rest) == 3 && rest[2] == "ack"
+	if off || (len(rest) != 2 && !ack) || rest[0] == "" || rest[1] == "" {
+		writeJSON(w, http.StatusNotFound, map[string]any{"message": "Not Found"})
+		return
+	}
+	client, group := rest[0], rest[1]
+	switch {
+	case ack && r.Method == http.MethodPost:
+		f.placementAck(w, client, group, raw)
+	case !ack && r.Method == http.MethodPut:
+		f.placementPut(w, client, group, raw)
+	case !ack && r.Method == http.MethodGet:
+		f.placementGet(w, r, client, group)
+	case !ack && r.Method == http.MethodDelete:
+		f.mu.Lock()
+		fp, ok := f.placements[client+"/"+group]
+		ok = ok && fp.registered
+		if ok {
+			delete(f.placements, client+"/"+group)
+			f.notifyLocked()
+		}
+		f.mu.Unlock()
+		if !ok {
+			writePlacementGone(w)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	default:
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"message": "Method Not Allowed"})
+	}
+}
+
+// placementPutBody is the PUT body the core accepts.
+type placementPutBody struct {
+	PID       int      `json:"pid"`
+	Tier      string   `json:"tier"`
+	Active    bool     `json:"active"`
+	Weight    string   `json:"weight"`
+	Caps      []string `json:"caps"`
+	Estimates map[string]struct {
+		RamMB  uint64 `json:"ram_mb"`
+		VramMB uint64 `json:"vram_mb"`
+	} `json:"estimates"`
+	Current      string `json:"current"`
+	NoCPUWhenGPU bool   `json:"no_cpu_when_gpu"`
+	SharedWith   string `json:"shared_with"`
+}
+
+// placementAckBody is the ack body the core accepts.
+type placementAckBody struct {
+	Generation     int64  `json:"generation"`
+	Device         string `json:"device"`
+	OK             bool   `json:"ok"`
+	Error          string `json:"error"`
+	BoundaryWaitMs int64  `json:"boundary_wait_ms"`
+	LoadMs         int64  `json:"load_ms"`
+	PauseMs        int64  `json:"pause_ms"`
+	TotalMs        int64  `json:"total_ms"`
+	FirstCompile   bool   `json:"first_compile"`
+}
+
+func decodeStrict(raw []byte, v any) error {
+	dec := json.NewDecoder(strings.NewReader(string(raw)))
+	dec.DisallowUnknownFields()
+	return dec.Decode(v)
+}
+
+// invalidPlacement returns the error code and message of a refused PUT
+// body, or "" when the core accepts it.
+func invalidPlacement(raw []byte) (code, msg string) {
+	var b placementPutBody
+	if err := decodeStrict(raw, &b); err != nil {
+		return "", err.Error()
+	}
+	switch b.Tier {
+	case "", "interactive", "user_batch", "auto_batch", "maintenance":
+	default:
+		return "", "tier " + strconv.Quote(b.Tier)
+	}
+	switch b.Weight {
+	case resourcelease.PlacementWeightHigh, resourcelease.PlacementWeightLow, resourcelease.PlacementWeightLight:
+	default:
+		return "", "weight " + strconv.Quote(b.Weight)
+	}
+	caps := map[string]bool{}
+	for _, c := range b.Caps {
+		switch {
+		case strings.HasPrefix(c, "npu"):
+			return "npu_not_placeable", "cap " + strconv.Quote(c)
+		case c == "cpu", isGPUID(c):
+		default:
+			return "", "cap " + strconv.Quote(c)
+		}
+		caps[c] = true
+	}
+	for dev := range b.Estimates {
+		if !caps[dev] {
+			return "", "estimate for " + strconv.Quote(dev) + " outside caps"
+		}
+	}
+	return "", ""
+}
+
+func isGPUID(s string) bool {
+	n := strings.TrimPrefix(s, "gpu.")
+	if n == s || n == "" {
+		return false
+	}
+	for _, r := range n {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func (f *FakeCore) placementPut(w http.ResponseWriter, client, group string, raw []byte) {
+	if code, msg := invalidPlacement(raw); msg != "" {
+		body := map[string]any{"success": invalidParams, "message": "invalid placement: " + msg}
+		if code != "" {
+			body["error_code"] = code
+		}
+		writeJSON(w, http.StatusBadRequest, body)
+		return
+	}
+	var body map[string]any
+	_ = json.Unmarshal(raw, &body)
+	var caps []string
+	if cs, ok := body["caps"].([]any); ok {
+		for _, c := range cs {
+			if s, ok := c.(string); ok {
+				caps = append(caps, s)
+			}
+		}
+	}
+	f.mu.Lock()
+	fp := f.placementLocked(client, group)
+	fp.registered, fp.body = true, body
+	if fp.assignment.Generation == 0 {
+		device := ""
+		if len(caps) > 0 {
+			device = caps[0]
+		}
+		fp.assignment = resourcelease.Assignment{
+			Client: client, Group: group, Device: device, Reason: resourcelease.PlacementReasonStandard,
+			Generation: 1, Since: time.Now().UTC().Truncate(time.Second),
+		}
+	}
+	data := assignmentData(fp.assignment)
+	f.notifyLocked()
+	f.mu.Unlock()
+	writeOK(w, data)
+}
+
+func (f *FakeCore) placementGet(w http.ResponseWriter, r *http.Request, client, group string) {
+	q := r.URL.Query()
+	wait := time.Duration(0)
+	if ms, err := strconv.Atoi(q.Get("wait_ms")); err == nil && ms > 0 {
+		wait = min(time.Duration(ms)*time.Millisecond, maxLongPoll)
+	}
+	gen, genErr := strconv.ParseInt(q.Get("generation"), 10, 64)
+	forChange := q.Get("wait_for") == "change" && genErr == nil
+	var deadline <-chan time.Time
+	if wait > 0 {
+		t := time.NewTimer(wait)
+		defer t.Stop()
+		deadline = t.C
+	}
+	for {
+		f.mu.Lock()
+		fp, ok := f.placements[client+"/"+group]
+		if !ok || !fp.registered {
+			f.mu.Unlock()
+			writePlacementGone(w)
+			return
+		}
+		if !forChange || wait == 0 || fp.assignment.Generation != gen {
+			data := assignmentData(fp.assignment)
+			f.mu.Unlock()
+			writeOK(w, data)
+			return
+		}
+		changed := f.changed
+		f.mu.Unlock()
+		select {
+		case <-changed:
+		case <-deadline:
+			wait = 0 // answer the current assignment on the next loop
+		case <-r.Context().Done():
+			return
+		case <-f.done:
+			return
+		}
+	}
+}
+
+func (f *FakeCore) placementAck(w http.ResponseWriter, client, group string, raw []byte) {
+	var b placementAckBody
+	if err := decodeStrict(raw, &b); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": invalidParams, "message": "invalid ack: " + err.Error()})
+		return
+	}
+	f.mu.Lock()
+	fp, ok := f.placements[client+"/"+group]
+	if !ok || !fp.registered {
+		f.mu.Unlock()
+		writePlacementGone(w)
+		return
+	}
+	var body map[string]any
+	_ = json.Unmarshal(raw, &body)
+	fp.acks = append(fp.acks, body)
+	data := assignmentData(fp.assignment)
+	f.mu.Unlock()
+	writeOK(w, data)
+}
+
+func assignmentData(a resourcelease.Assignment) map[string]any {
+	since := ""
+	if !a.Since.IsZero() {
+		since = a.Since.UTC().Format(time.RFC3339Nano)
+	}
+	return map[string]any{
+		"client": a.Client, "group": a.Group, "device": a.Device, "pci": a.PCI,
+		"generation": a.Generation, "reason": a.Reason, "break_before_make": a.BreakBeforeMake, "since": since,
+	}
+}
+
+func writePlacementGone(w http.ResponseWriter) {
+	writeJSON(w, http.StatusNotFound, map[string]any{"success": http.StatusNotFound, "message": "placement group not registered"})
 }

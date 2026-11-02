@@ -1,6 +1,9 @@
 package resourcelease
 
-import "time"
+import (
+	"sync"
+	"time"
+)
 
 // Hooks for the external tests (package resourcelease_test), which cannot be
 // internal tests because they import leasetest (an import cycle otherwise).
@@ -64,3 +67,79 @@ func SetHandoffAfterReadForTest(fn func()) {
 
 // ClosedForTest reports whether Close has started on c.
 func ClosedForTest(c *Client) bool { return c.isClosed() }
+
+// FakeClockForTest is a manual clock for Placement: timers fire only on
+// Advance.
+type FakeClockForTest struct {
+	mu      sync.Mutex
+	now     time.Time
+	waiters []*fakeTimer
+}
+
+type fakeTimer struct {
+	at time.Time
+	ch chan time.Time
+}
+
+// NewFakeClockForTest returns a fake clock at 2026-10-30T10:00:00Z.
+func NewFakeClockForTest() *FakeClockForTest {
+	return &FakeClockForTest{now: time.Date(2026, 10, 30, 10, 0, 0, 0, time.UTC)}
+}
+
+func (f *FakeClockForTest) Now() time.Time {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.now
+}
+
+func (f *FakeClockForTest) After(d time.Duration) (<-chan time.Time, func()) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	ch := make(chan time.Time, 1)
+	if d <= 0 {
+		ch <- f.now
+		return ch, func() {}
+	}
+	t := &fakeTimer{at: f.now.Add(d), ch: ch}
+	f.waiters = append(f.waiters, t)
+	return ch, func() { f.remove(t) }
+}
+
+func (f *FakeClockForTest) remove(t *fakeTimer) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i, w := range f.waiters {
+		if w == t {
+			f.waiters = append(f.waiters[:i], f.waiters[i+1:]...)
+			return
+		}
+	}
+}
+
+// Advance moves the clock by d and fires every timer that is due.
+func (f *FakeClockForTest) Advance(d time.Duration) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.now = f.now.Add(d)
+	kept := f.waiters[:0]
+	for _, w := range f.waiters {
+		if !w.at.After(f.now) {
+			w.ch <- f.now
+			continue
+		}
+		kept = append(kept, w)
+	}
+	f.waiters = kept
+}
+
+// Waiters is the number of armed timers.
+func (f *FakeClockForTest) Waiters() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.waiters)
+}
+
+// SetPlacementClockForTest makes p use clk; call it before Start.
+func SetPlacementClockForTest(p *Placement, clk *FakeClockForTest) {
+	p.clock = clk
+}

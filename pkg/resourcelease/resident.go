@@ -152,6 +152,61 @@ func (c *Client) inheritKeep(old, nl *Lease) bool {
 	return true
 }
 
+// CompleteMove finishes a move of a resident to another device: the caller
+// acquired moved with a plain admission (Request.Devices = the new device,
+// not AlreadyLoaded, so the core checks the new device's pools), loaded the
+// resident there and stopped using the old device. The KeepOnClose mark of
+// old moves to moved and old is released with ReleaseAsync; ctx is not used
+// by that release, which outlives the call.
+//
+// A moved lease that is nil or not a real lease (fail-open, id-less) takes
+// no mark, and old is released all the same: the old device is free either
+// way. Nil old, or old being moved, does nothing; after Close nothing
+// happens (Close handled both leases).
+func (c *Client) CompleteMove(ctx context.Context, old, moved *Lease) {
+	_ = ctx
+	if old == nil || old == moved || (moved != nil && old.ID != "" && old.ID == moved.ID) {
+		return
+	}
+	if !c.transferKeep(old, moved) {
+		return
+	}
+	c.ReleaseAsync(old, ReleaseInfo{})
+}
+
+// transferKeep moves the KeepOnClose mark of old to moved (dropped when
+// moved is not a real lease). Unlike inheritKeep, old loses its mark at
+// once: a Close before old's asynchronous release then deletes old instead
+// of handing it to the successor. It reports false once the client is
+// closed.
+func (c *Client) transferKeep(old, moved *Lease) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return false
+	}
+	if old.ID == "" {
+		return true
+	}
+	e, ok := c.keep[old.ID]
+	if !ok {
+		return true
+	}
+	delete(c.keep, old.ID)
+	if moved == nil || moved.FailOpen || moved.ID == "" {
+		return true
+	}
+	ne := HandoffEntry{ID: moved.ID, Workload: moved.workload, PID: moved.pid, Device: moved.Device}
+	if ne.Workload == "" {
+		ne.Workload = e.Workload
+	}
+	if ne.PID == 0 {
+		ne.PID = e.PID
+	}
+	c.keep[moved.ID] = ne
+	return true
+}
+
 func releaseRequested(l *Lease) bool {
 	if l == nil {
 		return false
