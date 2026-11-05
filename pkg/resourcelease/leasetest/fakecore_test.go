@@ -393,20 +393,23 @@ func TestFakeCorePlacementValidation(t *testing.T) {
 		body map[string]any
 		code string
 	}{
-		"unknown field":          {body: placementBody(map[string]any{"bogus": 1})},
-		"unknown estimate field": {body: placementBody(map[string]any{"estimates": map[string]any{"cpu": map[string]any{"ram_mb": 1, "gpu_mb": 2}}})},
-		"weight":                 {body: placementBody(map[string]any{"weight": "medium"})},
-		"weight missing":         {body: placementBody(map[string]any{"weight": nil})},
+		"unknown field":          {body: placementBody(map[string]any{"bogus": 1}), code: "invalid_body"},
+		"unknown estimate field": {body: placementBody(map[string]any{"estimates": map[string]any{"cpu": map[string]any{"ram_mb": 1, "gpu_mb": 2}}}), code: "invalid_body"},
+		"weight":                 {body: placementBody(map[string]any{"weight": "medium"}), code: "bad_weight"},
+		"weight missing":         {body: placementBody(map[string]any{"weight": nil}), code: "bad_weight"},
 		"npu cap":                {body: placementBody(map[string]any{"caps": []string{"npu.0", "cpu"}, "estimates": map[string]any{}}), code: "npu_not_placeable"},
-		"bad cap":                {body: placementBody(map[string]any{"caps": []string{"gpu.x"}, "estimates": map[string]any{}})},
-		"estimate not in caps":   {body: placementBody(map[string]any{"caps": []string{"cpu"}})},
-		"tier":                   {body: placementBody(map[string]any{"tier": "urgent"})},
+		"bad cap":                {body: placementBody(map[string]any{"caps": []string{"gpu.x"}, "estimates": map[string]any{}}), code: "unknown_device"},
+		"estimate not in caps":   {body: placementBody(map[string]any{"caps": []string{"cpu"}}), code: "invalid_placement"},
+		"tier":                   {body: placementBody(map[string]any{"tier": "urgent"}), code: "invalid_placement"},
+		// The core's order: weight before tier, estimates before caps.
+		"weight before tier":    {body: placementBody(map[string]any{"weight": "medium", "tier": "urgent"}), code: "bad_weight"},
+		"estimates before caps": {body: placementBody(map[string]any{"caps": []string{"gpu.x"}}), code: "invalid_placement"},
 	} {
 		r := call(t, f, http.MethodPut, p, tc.body)
 		if r.status != http.StatusBadRequest || r.env["success"] != 4000.0 {
 			t.Fatalf("%s: PUT = %+v, want 400", name, r)
 		}
-		if tc.code != "" && r.env["error_code"] != tc.code {
+		if r.env["error_code"] != tc.code {
 			t.Fatalf("%s: error_code %v, want %s", name, r.env["error_code"], tc.code)
 		}
 	}
@@ -507,5 +510,98 @@ func TestFakeCoreDown(t *testing.T) {
 	f.Down(false)
 	if b, _ := os.ReadFile(f.URLFile); strings.TrimSpace(string(b)) != f.URL {
 		t.Fatalf("Down(false) left %q", b)
+	}
+}
+
+// The overview declares the placement features set with
+// SetPlacementFeatures; the PUT accepts the declared fields only, like an
+// older core refusing unknown fields with invalid_body.
+func TestFakeCorePlacementFeatures(t *testing.T) {
+	f := New(t)
+	const p = "/v1/resources/placements/parser/parser-video"
+	capDetails := []any{map[string]any{"device": "gpu.0", "runtime": "openvino", "threshold": "available",
+		"members": map[string]any{"vlm": "loadable"}, "fingerprint": "sha256:x", "last_error": "", "units_per_min": 3.2}}
+	raw := map[string]any{"gpu.0": map[string]any{"host_mb": 1536, "device_mb": 6144}}
+
+	r := call(t, f, http.MethodGet, "/v1/resources/overview", nil)
+	pl, _ := r.data["placement"].(map[string]any)
+	if r.status != http.StatusOK || pl == nil || len(pl) != 0 {
+		t.Fatalf("older core overview = %+v, want an empty placement section", r)
+	}
+	for name, body := range map[string]map[string]any{
+		"cap_details":   placementBody(map[string]any{"cap_details": capDetails}),
+		"raw_estimates": placementBody(map[string]any{"raw_estimates": raw}),
+	} {
+		if r := call(t, f, http.MethodPut, p, body); r.status != http.StatusBadRequest || r.env["error_code"] != "invalid_body" {
+			t.Fatalf("older core took %s: %+v", name, r)
+		}
+	}
+	if r := call(t, f, http.MethodPut, p, placementBody(map[string]any{"bogus": 1})); r.env["error_code"] != "invalid_body" {
+		t.Fatalf("unknown field = %+v, want invalid_body", r)
+	}
+
+	f.SetPlacementFeatures(resourcelease.PlacementFeatureCapDetails)
+	r = call(t, f, http.MethodGet, "/v1/resources/overview", nil)
+	pl, _ = r.data["placement"].(map[string]any)
+	if !reflect.DeepEqual(pl["features"], []any{"cap_details"}) {
+		t.Fatalf("overview features = %v", pl["features"])
+	}
+	if r := call(t, f, http.MethodPut, p, placementBody(map[string]any{"cap_details": capDetails, "raw_estimates": raw})); r.env["error_code"] != "invalid_body" {
+		t.Fatalf("undeclared raw_estimates = %+v, want invalid_body", r)
+	}
+	if r := call(t, f, http.MethodPut, p, placementBody(map[string]any{"cap_details": capDetails})); r.status != http.StatusOK {
+		t.Fatalf("declared cap_details = %+v", r)
+	}
+	if got := f.Placement("parser", "parser-video").Body["cap_details"]; got == nil {
+		t.Fatal("the accepted body lost cap_details")
+	}
+
+	f.SetPlacementFeatures(resourcelease.PlacementFeatureCapDetails, resourcelease.PlacementFeatureRawEstimates)
+	if r := call(t, f, http.MethodPut, p, placementBody(map[string]any{"raw_estimates": raw})); r.status != http.StatusOK {
+		t.Fatalf("declared raw_estimates = %+v", r)
+	}
+	outside := map[string]any{"gpu.9": map[string]any{"host_mb": 1, "device_mb": 0}}
+	if r := call(t, f, http.MethodPut, p, placementBody(map[string]any{"raw_estimates": outside})); r.env["error_code"] != "invalid_placement" {
+		t.Fatalf("raw estimate outside caps = %+v, want invalid_placement", r)
+	}
+	bad := []any{map[string]any{"device": "gpu.0", "runtime": "openvino", "threshold": "maybe",
+		"members": map[string]any{"vlm": "loadable"}, "fingerprint": "", "last_error": ""}}
+	if r := call(t, f, http.MethodPut, p, placementBody(map[string]any{"cap_details": bad})); r.env["error_code"] != "invalid_placement" {
+		t.Fatalf("bad threshold = %+v, want invalid_placement", r)
+	}
+	recs := f.Requests()
+	if last := recs[len(recs)-1]; len(last.Raw) == 0 || !strings.Contains(string(last.Raw), `"threshold":"maybe"`) {
+		t.Fatalf("Raw not recorded: %q", last.Raw)
+	}
+	// The frozen hard limits on runtime, member names and fingerprint.
+	item := func(over map[string]any) []any {
+		d := map[string]any{"device": "gpu.0", "runtime": "openvino", "threshold": "available",
+			"members": map[string]any{"vlm": "loadable"}, "fingerprint": "sha256:x", "last_error": ""}
+		for k, v := range over {
+			d[k] = v
+		}
+		return []any{d}
+	}
+	for name, tc := range map[string]struct {
+		over map[string]any
+		ok   bool
+	}{
+		"runtime upper case":        {over: map[string]any{"runtime": "ORT-OpenVINO"}},
+		"runtime empty":             {over: map[string]any{"runtime": ""}},
+		"runtime 65 characters":     {over: map[string]any{"runtime": strings.Repeat("a", 65)}},
+		"runtime 64 characters":     {over: map[string]any{"runtime": "llamacpp:vulkan-1.2_x." + strings.Repeat("a", 42)}, ok: true},
+		"member with a dash":        {over: map[string]any{"members": map[string]any{"clip-visual": "available"}}},
+		"member 33 characters":      {over: map[string]any{"members": map[string]any{strings.Repeat("m", 33): "available"}}},
+		"member 32 characters":      {over: map[string]any{"members": map[string]any{"clip_visual_" + strings.Repeat("m", 20): "available"}}, ok: true},
+		"fingerprint 81 characters": {over: map[string]any{"fingerprint": "sha256:" + strings.Repeat("f", 74)}},
+		"fingerprint 80 characters": {over: map[string]any{"fingerprint": "sha256:" + strings.Repeat("f", 73)}, ok: true},
+	} {
+		r := call(t, f, http.MethodPut, p, placementBody(map[string]any{"cap_details": item(tc.over)}))
+		switch {
+		case tc.ok && r.status != http.StatusOK:
+			t.Fatalf("%s refused: %+v", name, r)
+		case !tc.ok && (r.status != http.StatusBadRequest || r.env["error_code"] != "invalid_placement"):
+			t.Fatalf("%s = %+v, want 400 invalid_placement", name, r)
+		}
 	}
 }

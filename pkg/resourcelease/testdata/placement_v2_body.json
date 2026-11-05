@@ -1,0 +1,77 @@
+{
+  "schema": 1,
+  "source": "placement PUT bodies of dynamic allocation phase 3B2-1: capability details and raw estimates are only sent once the core declares them in overview placement.features; without a declaration the body is the 3B1 body of placement_requests.json unchanged",
+  "cases": [
+    {"name": "parser-video, core declaring both features", "client": "parser",
+     "features": ["cap_details", "raw_estimates"],
+     "spec": {"group": "parser-video", "weight": "high", "caps": ["gpu.0", "gpu.1", "cpu"],
+              "estimates": {"gpu.0": {"ram_mb": 3000, "vram_mb": 0}, "gpu.1": {"ram_mb": 256, "vram_mb": 3000}, "cpu": {"ram_mb": 3000, "vram_mb": 0}},
+              "no_cpu_when_gpu": true, "local_default": "gpu.0"},
+     "state": {"pid": 1234, "tier": "auto_batch", "active": true, "current": "gpu.0", "shared_with": ""},
+     "details": {
+       "cap_details": [
+         {"device": "gpu.0", "runtime": "openvino", "threshold": "available",
+          "members": {"vlm": "loadable", "languagebind": "available"},
+          "fingerprint": "sha256:0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0", "last_error": "", "units_per_min": 3.2},
+         {"device": "gpu.1", "runtime": "openvino", "threshold": "available",
+          "members": {"vlm": "unsupported", "languagebind": "available"},
+          "fingerprint": "sha256:a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a6978879", "last_error": "load_failed: out of device memory"}
+       ],
+       "raw_estimates": {"gpu.0": {"host_mb": 1536, "device_mb": 6144}, "cpu": {"host_mb": 9000, "device_mb": 0}}
+     },
+     "method": "PUT", "path": "/v1/resources/placements/parser/parser-video",
+     "body": {"pid": 1234, "tier": "auto_batch", "active": true, "weight": "high", "caps": ["gpu.0", "gpu.1", "cpu"],
+              "estimates": {"gpu.0": {"ram_mb": 3000, "vram_mb": 0}, "gpu.1": {"ram_mb": 256, "vram_mb": 3000}, "cpu": {"ram_mb": 3000, "vram_mb": 0}},
+              "current": "gpu.0", "no_cpu_when_gpu": true, "shared_with": "",
+              "cap_details": [
+                {"device": "gpu.0", "runtime": "openvino", "threshold": "available",
+                 "members": {"vlm": "loadable", "languagebind": "available"},
+                 "fingerprint": "sha256:0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0", "last_error": "", "units_per_min": 3.2},
+                {"device": "gpu.1", "runtime": "openvino", "threshold": "available",
+                 "members": {"vlm": "unsupported", "languagebind": "available"},
+                 "fingerprint": "sha256:a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a6978879", "last_error": "load_failed: out of device memory"}
+              ],
+              "raw_estimates": {"gpu.0": {"host_mb": 1536, "device_mb": 6144}, "cpu": {"host_mb": 9000, "device_mb": 0}}}},
+    {"name": "parser-video, core declaring cap_details only", "client": "parser",
+     "features": ["cap_details"],
+     "spec": {"group": "parser-video", "weight": "high", "caps": ["gpu.0", "gpu.1", "cpu"],
+              "estimates": {"gpu.0": {"ram_mb": 3000, "vram_mb": 0}, "gpu.1": {"ram_mb": 256, "vram_mb": 3000}, "cpu": {"ram_mb": 3000, "vram_mb": 0}},
+              "no_cpu_when_gpu": true, "local_default": "gpu.0"},
+     "state": {"pid": 1234, "tier": "auto_batch", "active": true, "current": "gpu.0", "shared_with": ""},
+     "details": {
+       "cap_details": [
+         {"device": "gpu.0", "runtime": "openvino", "threshold": "available",
+          "members": {"vlm": "loadable", "languagebind": "available"},
+          "fingerprint": "sha256:0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0", "last_error": "", "units_per_min": 3.2}
+       ],
+       "raw_estimates": {"gpu.0": {"host_mb": 1536, "device_mb": 6144}, "cpu": {"host_mb": 9000, "device_mb": 0}}
+     },
+     "method": "PUT", "path": "/v1/resources/placements/parser/parser-video",
+     "body": {"pid": 1234, "tier": "auto_batch", "active": true, "weight": "high", "caps": ["gpu.0", "gpu.1", "cpu"],
+              "estimates": {"gpu.0": {"ram_mb": 3000, "vram_mb": 0}, "gpu.1": {"ram_mb": 256, "vram_mb": 3000}, "cpu": {"ram_mb": 3000, "vram_mb": 0}},
+              "current": "gpu.0", "no_cpu_when_gpu": true, "shared_with": "",
+              "cap_details": [
+                {"device": "gpu.0", "runtime": "openvino", "threshold": "available",
+                 "members": {"vlm": "loadable", "languagebind": "available"},
+                 "fingerprint": "sha256:0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0", "last_error": "", "units_per_min": 3.2}
+              ]}},
+    {"name": "photos-ingest, older core without features", "client": "photos",
+     "features": [],
+     "spec": {"group": "photos-ingest", "weight": "low", "caps": ["gpu.0", "gpu.1", "cpu"],
+              "estimates": {"gpu.0": {"ram_mb": 2200, "vram_mb": 0}, "gpu.1": {"ram_mb": 300, "vram_mb": 2000}, "cpu": {"ram_mb": 2200, "vram_mb": 0}},
+              "no_cpu_when_gpu": false, "local_default": "cpu"},
+     "state": {"pid": 2345, "tier": "auto_batch", "active": false, "current": "", "shared_with": ""},
+     "details": {
+       "cap_details": [
+         {"device": "gpu.0", "runtime": "ort-openvino", "threshold": "available",
+          "members": {"clip_visual": "available", "face": "available", "ocr": "available"},
+          "fingerprint": "sha256:1111111111111111111111111111111111111111111111111111111111111111", "last_error": ""}
+       ],
+       "raw_estimates": {"gpu.0": {"host_mb": 2200, "device_mb": 0}}
+     },
+     "method": "PUT", "path": "/v1/resources/placements/photos/photos-ingest",
+     "body": {"pid": 2345, "tier": "auto_batch", "active": false, "weight": "low", "caps": ["gpu.0", "gpu.1", "cpu"],
+              "estimates": {"gpu.0": {"ram_mb": 2200, "vram_mb": 0}, "gpu.1": {"ram_mb": 300, "vram_mb": 2000}, "cpu": {"ram_mb": 2200, "vram_mb": 0}},
+              "current": "", "no_cpu_when_gpu": false, "shared_with": ""}}
+  ]
+}

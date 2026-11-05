@@ -260,7 +260,8 @@ func (c *Client) send(ctx context.Context, method, path string, body any) (json.
 	switch {
 	case resp.StatusCode == http.StatusBadRequest:
 		var rejection struct {
-			Code string `json:"error_code"`
+			Code    string `json:"error_code"`
+			Message string `json:"message"`
 		}
 		_ = json.NewDecoder(io.LimitReader(resp.Body, errorBodyLimit)).Decode(&rejection)
 		switch rejection.Code {
@@ -269,7 +270,7 @@ func (c *Client) send(ctx context.Context, method, path string, body any) (json.
 		case "":
 			return nil, false, ErrInvalidRequest
 		}
-		return nil, false, &rejectionError{code: rejection.Code}
+		return nil, false, &rejectionError{code: rejection.Code, message: rejection.Message}
 	case resp.StatusCode >= 400:
 		var e envelope
 		_ = json.NewDecoder(io.LimitReader(resp.Body, errorBodyLimit)).Decode(&e)
@@ -298,8 +299,8 @@ func (c *Client) send(ctx context.Context, method, path string, body any) (json.
 
 // rejectionError is a 400 answer with an error_code other than
 // invalid_budget (e.g. npu_not_placeable, unknown_device): it is
-// ErrInvalidRequest and keeps the code for the logs.
-type rejectionError struct{ code string }
+// ErrInvalidRequest and keeps the code and the core's message for the logs.
+type rejectionError struct{ code, message string }
 
 func (e *rejectionError) Error() string {
 	return ErrInvalidRequest.Error() + " (error_code " + e.code + ")"
@@ -317,6 +318,16 @@ func rejectionCode(err error) string {
 		return re.code
 	case errors.Is(err, ErrBudgetRejected):
 		return string(CodeInvalidBudget)
+	}
+	return ""
+}
+
+// rejectionMessage is the core's message of a 400 answer that carried an
+// error_code other than invalid_budget, "" otherwise.
+func rejectionMessage(err error) string {
+	var re *rejectionError
+	if errors.As(err, &re) {
+		return re.message
 	}
 	return ""
 }

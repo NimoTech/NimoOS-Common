@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -784,6 +785,727 @@ func TestPlacementEmptyGroupRefused(t *testing.T) {
 		}
 		if calls.Load() != 0 {
 			t.Fatalf("group %q: state read %d times", group, calls.Load())
+		}
+	}
+}
+
+// ---- 3B2-1: capability details and raw estimates, negotiated with the core ----
+
+const overviewPath = "/v1/resources/overview"
+
+// placementV2Golden is testdata/placement_v2_body.json.
+type placementV2Golden struct {
+	Schema int    `json:"schema"`
+	Source string `json:"source"`
+	Cases  []struct {
+		Name     string   `json:"name"`
+		Client   string   `json:"client"`
+		Features []string `json:"features"`
+		Spec     struct {
+			Group     string   `json:"group"`
+			Weight    string   `json:"weight"`
+			Caps      []string `json:"caps"`
+			Estimates map[string]struct {
+				RamMB  uint64 `json:"ram_mb"`
+				VramMB uint64 `json:"vram_mb"`
+			} `json:"estimates"`
+			NoCPUWhenGPU bool   `json:"no_cpu_when_gpu"`
+			LocalDefault string `json:"local_default"`
+		} `json:"spec"`
+		State struct {
+			PID        int    `json:"pid"`
+			Tier       string `json:"tier"`
+			Active     bool   `json:"active"`
+			Current    string `json:"current"`
+			SharedWith string `json:"shared_with"`
+		} `json:"state"`
+		Details struct {
+			CapDetails []struct {
+				Device      string            `json:"device"`
+				Runtime     string            `json:"runtime"`
+				Threshold   string            `json:"threshold"`
+				Members     map[string]string `json:"members"`
+				Fingerprint string            `json:"fingerprint"`
+				LastError   string            `json:"last_error"`
+				UnitsPerMin float64           `json:"units_per_min"`
+			} `json:"cap_details"`
+			RawEstimates map[string]struct {
+				HostMB   uint64 `json:"host_mb"`
+				DeviceMB uint64 `json:"device_mb"`
+			} `json:"raw_estimates"`
+		} `json:"details"`
+		Method string          `json:"method"`
+		Path   string          `json:"path"`
+		Body   json.RawMessage `json:"body"`
+	} `json:"cases"`
+}
+
+func loadPlacementV2Golden(t *testing.T) placementV2Golden {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join("testdata", "placement_v2_body.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var g placementV2Golden
+	dec := json.NewDecoder(strings.NewReader(string(b)))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&g); err != nil {
+		t.Fatalf("placement v2 golden file: %v", err)
+	}
+	if g.Schema != 1 || len(g.Cases) < 3 {
+		t.Fatalf("placement v2 golden file: schema %d, %d cases", g.Schema, len(g.Cases))
+	}
+	return g
+}
+
+func overviewGets(f *leasetest.FakeCore) []leasetest.Recorded {
+	return filter(f, http.MethodGet, func(p string) bool { return p == overviewPath })
+}
+
+// detailedSpec is ingestSpec with capability details and raw estimates.
+func detailedSpec(details func() rl.PlacementDetails) rl.PlacementSpec {
+	s := ingestSpec()
+	s.Details = details
+	return s
+}
+
+func ingestDetails() rl.PlacementDetails {
+	return rl.PlacementDetails{
+		CapDetails: []rl.CapDetail{{
+			Device: "gpu.0", Runtime: "ort-openvino", Threshold: rl.CapAvailable,
+			Members:     map[string]string{"clip_visual": rl.CapAvailable, "face": rl.CapLoadable, "ocr": rl.CapAvailable},
+			Fingerprint: "sha256:" + strings.Repeat("ab", 32), UnitsPerMin: 12.5,
+		}},
+		RawEstimates: map[string]rl.RawEstimate{"gpu.1": {HostMB: 300, DeviceMB: 2000}, "cpu": {HostMB: 2200}},
+	}
+}
+
+func hasDetails(body map[string]any) bool {
+	_, cd := body["cap_details"]
+	_, re := body["raw_estimates"]
+	return cd || re
+}
+
+// startGoldenV2 registers the group of one golden case and returns the
+// first PUT once it is recorded.
+func runV2Case(t *testing.T, g placementV2Golden, i int) (leasetest.Recorded, *rl.Placement, *leasetest.FakeCore) {
+	t.Helper()
+	tc := g.Cases[i]
+	f := leasetest.New(t)
+	f.SetPlacementFeatures(tc.Features...)
+	opts := photosOpts(f)
+	opts.Client = tc.Client
+	c := newClient(t, opts)
+	t.Cleanup(func() { c.Close(context.Background()) })
+	spec := rl.PlacementSpec{
+		Group: tc.Spec.Group, Weight: tc.Spec.Weight, Caps: tc.Spec.Caps,
+		Estimates:    map[string]rl.PlacementEstimate{},
+		NoCPUWhenGPU: tc.Spec.NoCPUWhenGPU, LocalDefault: tc.Spec.LocalDefault,
+	}
+	for k, e := range tc.Spec.Estimates {
+		spec.Estimates[k] = rl.PlacementEstimate{RamMB: e.RamMB, VramMB: e.VramMB}
+	}
+	var d rl.PlacementDetails
+	for _, cd := range tc.Details.CapDetails {
+		d.CapDetails = append(d.CapDetails, rl.CapDetail{
+			Device: cd.Device, Runtime: cd.Runtime, Threshold: cd.Threshold, Members: cd.Members,
+			Fingerprint: cd.Fingerprint, LastError: cd.LastError, UnitsPerMin: cd.UnitsPerMin,
+		})
+	}
+	if tc.Details.RawEstimates != nil {
+		d.RawEstimates = map[string]rl.RawEstimate{}
+		for k, e := range tc.Details.RawEstimates {
+			d.RawEstimates[k] = rl.RawEstimate{HostMB: e.HostMB, DeviceMB: e.DeviceMB}
+		}
+	}
+	spec.Details = func() rl.PlacementDetails { return d }
+	state := rl.PlacementState{
+		PID: tc.State.PID, Tier: rl.Tier(tc.State.Tier), Active: tc.State.Active,
+		Current: tc.State.Current, SharedWith: tc.State.SharedWith,
+	}
+	p := c.Placement(spec, func() rl.PlacementState { return state })
+	p.Start(context.Background())
+	eventually(t, 2*time.Second, func() bool { return len(placementPuts(f)) >= 1 }, "no registration")
+	put := placementPuts(f)[0]
+	if put.Method != tc.Method || put.Path != tc.Path {
+		t.Fatalf("register %s %s, want %s %s", put.Method, put.Path, tc.Method, tc.Path)
+	}
+	if n := len(overviewGets(f)); n != 1 {
+		t.Fatalf("%d overview reads before the registration, want 1", n)
+	}
+	eventually(t, 2*time.Second, func() bool { return p.Current().Reason == rl.PlacementReasonStandard }, "registration not accepted")
+	return put, p, f
+}
+
+// An older core (no placement.features in the overview) gets the 3B1 body,
+// byte for byte, whatever the service's Details say; a spec without Details
+// never reads the overview at all.
+func TestPlacementSendsLegacyBodyWithoutFeatures(t *testing.T) {
+	g := loadPlacementV2Golden(t)
+	b1 := loadPlacementGolden(t)
+	idx := -1
+	for i, tc := range g.Cases {
+		if len(tc.Features) == 0 {
+			idx = i
+		}
+	}
+	if idx < 0 {
+		t.Fatal("no older-core case in the v2 golden file")
+	}
+	put, _, _ := runV2Case(t, g, idx)
+	sameJSON(t, "legacy register body", put.Body, generic(t, g.Cases[idx].Body))
+	if hasDetails(put.Body) {
+		t.Fatalf("an older core got the new fields: %v", put.Body)
+	}
+	// Byte for byte the body the 3B1 SDK sends for this group (encoding/json
+	// of the golden map: sorted keys, same numbers).
+	var want json.RawMessage
+	for _, reg := range b1.Register {
+		if reg.Client == g.Cases[idx].Client && reg.Spec.Group == g.Cases[idx].Spec.Group {
+			want = reg.Body
+		}
+	}
+	if want == nil {
+		t.Fatal("no 3B1 golden registration for the older-core case")
+	}
+	wantBytes, err := json.Marshal(generic(t, want))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(put.Raw) != string(wantBytes) {
+		t.Fatalf("legacy body bytes differ from 3B1\n got %s\nwant %s", put.Raw, wantBytes)
+	}
+
+	t.Run("no Details, no overview read", func(t *testing.T) {
+		f := leasetest.New(t)
+		f.SetPlacementFeatures(rl.PlacementFeatureCapDetails, rl.PlacementFeatureRawEstimates)
+		c := newClient(t, photosOpts(f))
+		t.Cleanup(func() { c.Close(context.Background()) })
+		p := c.Placement(ingestSpec(), ingestState)
+		clk := rl.NewFakeClockForTest()
+		rl.SetPlacementClockForTest(p, clk)
+		p.Start(context.Background())
+		eventually(t, 2*time.Second, func() bool { return len(placementPuts(f)) == 1 }, "no registration")
+		stepClock(t, clk, 6*time.Minute, 20*time.Second)
+		eventually(t, 2*time.Second, func() bool { return len(placementPuts(f)) >= 10 }, "group not renewed")
+		if n := len(overviewGets(f)); n != 0 {
+			t.Fatalf("a placement without Details read the overview %d times", n)
+		}
+		for _, put := range placementPuts(f) {
+			if hasDetails(put.Body) {
+				t.Fatalf("a placement without Details sent new fields: %v", put.Body)
+			}
+		}
+	})
+
+	t.Run("empty Details on a featured core", func(t *testing.T) {
+		f := leasetest.New(t)
+		f.SetPlacementFeatures(rl.PlacementFeatureCapDetails, rl.PlacementFeatureRawEstimates)
+		c := newClient(t, photosOpts(f))
+		t.Cleanup(func() { c.Close(context.Background()) })
+		p := c.Placement(detailedSpec(func() rl.PlacementDetails { return rl.PlacementDetails{} }), ingestState)
+		p.Start(context.Background())
+		eventually(t, 2*time.Second, func() bool { return len(placementPuts(f)) == 1 }, "no registration")
+		if body := placementPuts(f)[0].Body; hasDetails(body) {
+			t.Fatalf("empty details were sent: %v", body)
+		}
+	})
+}
+
+// A core declaring the features gets the fields it declared, as in the
+// golden file.
+func TestPlacementSendsDetailsWhenFeatured(t *testing.T) {
+	g := loadPlacementV2Golden(t)
+	n := 0
+	for i, tc := range g.Cases {
+		if len(tc.Features) == 0 {
+			continue
+		}
+		n++
+		t.Run(tc.Name, func(t *testing.T) {
+			put, _, f := runV2Case(t, g, i)
+			sameJSON(t, "register body", put.Body, generic(t, tc.Body))
+			info := f.Placement(tc.Client, tc.Spec.Group)
+			if !info.Registered {
+				t.Fatal("the featured core did not take the registration")
+			}
+		})
+	}
+	if n < 2 {
+		t.Fatalf("%d featured golden cases, want 2", n)
+	}
+
+	t.Run("raw estimates outside caps are dropped", func(t *testing.T) {
+		f := leasetest.New(t)
+		f.SetPlacementFeatures(rl.PlacementFeatureCapDetails, rl.PlacementFeatureRawEstimates)
+		c := newClient(t, photosOpts(f))
+		t.Cleanup(func() { c.Close(context.Background()) })
+		d := ingestDetails()
+		d.RawEstimates["gpu.7"] = rl.RawEstimate{HostMB: 1}
+		p := c.Placement(detailedSpec(func() rl.PlacementDetails { return d }), ingestState)
+		p.Start(context.Background())
+		eventually(t, 2*time.Second, func() bool { return p.Current().Reason == rl.PlacementReasonStandard }, "registration refused")
+		raw, _ := placementPuts(f)[0].Body["raw_estimates"].(map[string]any)
+		if _, ok := raw["gpu.7"]; ok || len(raw) != 2 {
+			t.Fatalf("raw_estimates = %v, want gpu.1 and cpu only", raw)
+		}
+	})
+
+	t.Run("details are read before every registration", func(t *testing.T) {
+		f := leasetest.New(t)
+		f.SetPlacementFeatures(rl.PlacementFeatureCapDetails)
+		c := newClient(t, photosOpts(f))
+		t.Cleanup(func() { c.Close(context.Background()) })
+		var calls atomic.Int32
+		p := c.Placement(detailedSpec(func() rl.PlacementDetails {
+			d := ingestDetails()
+			d.CapDetails[0].LastError = "attempt " + string(rune('0'+calls.Add(1)))
+			return d
+		}), ingestState)
+		clk := rl.NewFakeClockForTest()
+		rl.SetPlacementClockForTest(p, clk)
+		p.Start(context.Background())
+		eventually(t, 2*time.Second, func() bool { return len(placementPuts(f)) == 1 }, "no registration")
+		stepClock(t, clk, 20*time.Second, 20*time.Second)
+		eventually(t, 2*time.Second, func() bool { return len(placementPuts(f)) == 2 }, "no renewal")
+		for i, put := range placementPuts(f) {
+			cds, _ := put.Body["cap_details"].([]any)
+			if len(cds) != 1 || cds[0].(map[string]any)["last_error"] != "attempt "+string(rune('1'+i)) {
+				t.Fatalf("PUT %d cap_details = %v", i, put.Body["cap_details"])
+			}
+		}
+	})
+
+	t.Run("a panicking Details callback sends the legacy body", func(t *testing.T) {
+		f := leasetest.New(t)
+		f.SetPlacementFeatures(rl.PlacementFeatureCapDetails, rl.PlacementFeatureRawEstimates)
+		opts := photosOpts(f)
+		logs := observed(&opts)
+		c := newClient(t, opts)
+		t.Cleanup(func() { c.Close(context.Background()) })
+		p := c.Placement(detailedSpec(func() rl.PlacementDetails { panic("capability table broken") }), ingestState)
+		p.Start(context.Background())
+		eventually(t, 2*time.Second, func() bool { return p.Current().Reason == rl.PlacementReasonStandard }, "registration lost")
+		if body := placementPuts(f)[0].Body; hasDetails(body) {
+			t.Fatalf("details sent after a panic: %v", body)
+		}
+		if n := len(placementLogs(logs, zapcore.ErrorLevel)); n != 1 {
+			t.Fatalf("%d error lines for the panicking callback, want 1", n)
+		}
+	})
+}
+
+// An older core refuses the new fields with 400 invalid_body: the same round
+// registers again with the legacy body, the next 10 min send only the legacy
+// body (one warning), then the new body is tried again.
+func TestPlacementFallsBackToLegacyBodyOn400(t *testing.T) {
+	f := leasetest.New(t)
+	f.SetPlacementFeatures(rl.PlacementFeatureCapDetails, rl.PlacementFeatureRawEstimates)
+	f.Respond(func(r leasetest.Recorded) (int, any, bool) {
+		if r.Method == http.MethodPut && hasDetails(r.Body) {
+			return http.StatusBadRequest, map[string]any{"success": 4000, "message": "invalid placement body: json: unknown field \"cap_details\"", "error_code": "invalid_body"}, true
+		}
+		return 0, nil, false
+	})
+	opts := photosOpts(f)
+	logs := observed(&opts)
+	c := newClient(t, opts)
+	t.Cleanup(func() { c.Close(context.Background()) })
+	p := c.Placement(detailedSpec(ingestDetails), ingestState)
+	clk := rl.NewFakeClockForTest()
+	rl.SetPlacementClockForTest(p, clk)
+	p.Start(context.Background())
+
+	// Same round: refused new body, accepted legacy body.
+	eventually(t, 2*time.Second, func() bool { return p.Current().Reason == rl.PlacementReasonStandard }, "the round did not register")
+	puts := placementPuts(f)
+	if len(puts) != 2 || !hasDetails(puts[0].Body) || hasDetails(puts[1].Body) {
+		t.Fatalf("first round PUTs = %v, want new body then legacy body", puts)
+	}
+	if !f.Placement("photos", "photos-ingest").Registered {
+		t.Fatal("the legacy body did not register")
+	}
+	if n := len(placementLogs(logs, zapcore.ErrorLevel)); n != 0 {
+		t.Fatalf("the fallback logged %d errors", n)
+	}
+
+	// Just under 10 min: legacy bodies only, and no overview read (the
+	// features do not matter while the hold runs).
+	stepClock(t, clk, 9*time.Minute+50*time.Second, 10*time.Second)
+	eventually(t, 2*time.Second, func() bool { return len(placementPuts(f)) >= 2+29 }, "group not renewed")
+	puts = placementPuts(f)
+	for i, put := range puts[1:] {
+		if hasDetails(put.Body) {
+			t.Fatalf("PUT %d within 10 min carried the new fields", i+1)
+		}
+	}
+	if n := len(overviewGets(f)); n != 1 {
+		t.Fatalf("%d overview reads during the legacy hold, want only the first", n)
+	}
+	if n := len(placementLogs(logs, zapcore.WarnLevel)); n != 1 {
+		t.Fatalf("%d warnings in the legacy period, want 1", n)
+	}
+
+	// After 10 min the new body is tried again (and refused again).
+	before := len(puts)
+	stepClock(t, clk, 30*time.Second, 10*time.Second)
+	eventually(t, 2*time.Second, func() bool {
+		for _, put := range placementPuts(f)[before:] {
+			if hasDetails(put.Body) {
+				return true
+			}
+		}
+		return false
+	}, "the new body was not tried again after 10 min")
+	if n := len(overviewGets(f)); n != 2 {
+		t.Fatalf("%d overview reads, want the expired cache read again once the hold ended", n)
+	}
+	// The second refusal starts a new hold: one more warning, not an error.
+	eventually(t, 2*time.Second, func() bool { return len(placementLogs(logs, zapcore.WarnLevel)) == 2 }, "no warning for the second hold")
+	if n := len(placementLogs(logs, zapcore.ErrorLevel)); n != 0 {
+		t.Fatalf("the fallback logged %d errors", n)
+	}
+	if cur := p.Current(); cur.Reason != rl.PlacementReasonStandard || cur.Device != "gpu.0" {
+		t.Fatalf("Current = %+v", cur)
+	}
+	noFailOpenWording(t, logs)
+}
+
+// Only invalid_body / invalid_placement to a body with new fields fall
+// back: another 400 code is a rejection as before (logged, retried next
+// round with the same body), and either code to a legacy body is not
+// retried within the round.
+func TestPlacement400OtherCodeNotFallback(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		features []string
+		code     string
+	}{
+		{"npu_not_placeable to the new body", []string{rl.PlacementFeatureCapDetails, rl.PlacementFeatureRawEstimates}, "npu_not_placeable"},
+		{"invalid_placement to the legacy body", nil, "invalid_placement"},
+		{"unknown_device to the new body", []string{rl.PlacementFeatureCapDetails}, "unknown_device"},
+		{"invalid_body to the legacy body", nil, "invalid_body"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := leasetest.New(t)
+			f.SetPlacementFeatures(tc.features...)
+			f.Respond(func(r leasetest.Recorded) (int, any, bool) {
+				if r.Method == http.MethodPut {
+					return http.StatusBadRequest, map[string]any{"success": 4000, "message": "refused", "error_code": tc.code}, true
+				}
+				return 0, nil, false
+			})
+			opts := photosOpts(f)
+			logs := observed(&opts)
+			c := newClient(t, opts)
+			t.Cleanup(func() { c.Close(context.Background()) })
+			p := c.Placement(detailedSpec(ingestDetails), ingestState)
+			clk := rl.NewFakeClockForTest()
+			rl.SetPlacementClockForTest(p, clk)
+			p.Start(context.Background())
+
+			eventually(t, 2*time.Second, func() bool { return len(placementLogs(logs, zapcore.ErrorLevel)) == 1 }, "rejection not logged")
+			eventually(t, 2*time.Second, func() bool { return clk.Waiters() >= 1 }, "register loop not waiting")
+			time.Sleep(50 * time.Millisecond)
+			if n := len(placementPuts(f)); n != 1 {
+				t.Fatalf("%d PUTs in the first round, want 1 (no fallback)", n)
+			}
+			if got := placementLogs(logs, zapcore.ErrorLevel)[0].ContextMap()["error_code"]; got != tc.code {
+				t.Fatalf("error_code = %v, want %s", got, tc.code)
+			}
+			stepClock(t, clk, 20*time.Second, 20*time.Second)
+			eventually(t, 2*time.Second, func() bool { return len(placementPuts(f)) == 2 }, "no second round")
+			puts := placementPuts(f)
+			if hasDetails(puts[0].Body) != (len(tc.features) > 0) || hasDetails(puts[1].Body) != hasDetails(puts[0].Body) {
+				t.Fatalf("PUT bodies changed without a fallback: %v / %v", puts[0].Body, puts[1].Body)
+			}
+			if n := len(placementLogs(logs, zapcore.WarnLevel)); n != 0 {
+				t.Fatalf("%d warnings, want none", n)
+			}
+		})
+	}
+}
+
+// The core's features are read from the overview and cached 5 min; a failed
+// read keeps the last answer (empty before any) and is retried no sooner
+// than a minute later.
+func TestCoreFeaturesCached(t *testing.T) {
+	f := leasetest.New(t)
+	var fail atomic.Bool
+	f.Respond(func(r leasetest.Recorded) (int, any, bool) {
+		if r.Path == overviewPath && fail.Load() {
+			return http.StatusInternalServerError, map[string]any{"success": 500}, true
+		}
+		return 0, nil, false
+	})
+	c := newClient(t, photosOpts(f))
+	t.Cleanup(func() { c.Close(context.Background()) })
+	ctx := context.Background()
+	t0 := time.Date(2026, 11, 4, 10, 0, 0, 0, time.UTC)
+	same := func(got []string, want ...string) bool { return strings.Join(got, ",") == strings.Join(want, ",") }
+
+	// A failure before any answer: nothing declared.
+	fail.Store(true)
+	if got := rl.CoreFeaturesForTest(c, ctx, t0); len(got) != 0 {
+		t.Fatalf("features after a failed first read = %v", got)
+	}
+	if got := rl.CoreFeaturesForTest(c, ctx, t0.Add(30*time.Second)); len(got) != 0 || len(overviewGets(f)) != 1 {
+		t.Fatalf("a failed read was retried within a minute (%d reads)", len(overviewGets(f)))
+	}
+	fail.Store(false)
+	f.SetPlacementFeatures(rl.PlacementFeatureCapDetails, rl.PlacementFeatureRawEstimates)
+	if got := rl.CoreFeaturesForTest(c, ctx, t0.Add(time.Minute)); !same(got, "cap_details", "raw_estimates") || len(overviewGets(f)) != 2 {
+		t.Fatalf("features = %v after %d reads", got, len(overviewGets(f)))
+	}
+	t1 := t0.Add(time.Minute)
+
+	// Cached for 5 min.
+	f.SetPlacementFeatures(rl.PlacementFeatureCapDetails)
+	if got := rl.CoreFeaturesForTest(c, ctx, t1.Add(4*time.Minute+59*time.Second)); !same(got, "cap_details", "raw_estimates") || len(overviewGets(f)) != 2 {
+		t.Fatalf("cache not used: %v after %d reads", got, len(overviewGets(f)))
+	}
+	if got := rl.CoreFeaturesForTest(c, ctx, t1.Add(5*time.Minute)); !same(got, "cap_details") || len(overviewGets(f)) != 3 {
+		t.Fatalf("cache not refreshed after 5 min: %v after %d reads", got, len(overviewGets(f)))
+	}
+	t2 := t1.Add(5 * time.Minute)
+
+	// A failed refresh keeps the last answer.
+	fail.Store(true)
+	if got := rl.CoreFeaturesForTest(c, ctx, t2.Add(5*time.Minute)); !same(got, "cap_details") || len(overviewGets(f)) != 4 {
+		t.Fatalf("failed refresh: %v after %d reads", got, len(overviewGets(f)))
+	}
+	// An older core: no features at all.
+	fail.Store(false)
+	f.SetPlacementFeatures()
+	if got := rl.CoreFeaturesForTest(c, ctx, t2.Add(6*time.Minute)); len(got) != 0 || len(overviewGets(f)) != 5 {
+		t.Fatalf("older core: %v after %d reads", got, len(overviewGets(f)))
+	}
+}
+
+// The reasons the core adds in 3B2-1 come with a device and reach the
+// service unchanged.
+func TestNewReasonsPassThrough(t *testing.T) {
+	if rl.PlacementReasonNeverFits != "never_fits" || rl.PlacementReasonNoCapableGPU != "no_capable_gpu" {
+		t.Fatalf("reason constants %q %q", rl.PlacementReasonNeverFits, rl.PlacementReasonNoCapableGPU)
+	}
+	f := leasetest.New(t)
+	c := newClient(t, photosOpts(f))
+	t.Cleanup(func() { c.Close(context.Background()) })
+	f.AssignPlacement("photos", "photos-ingest", "cpu", rl.PlacementReasonNeverFits)
+	p := c.Placement(ingestSpec(), ingestState)
+	p.Start(context.Background())
+	select {
+	case a := <-p.Changes():
+		if a.Device != "cpu" || a.Reason != rl.PlacementReasonNeverFits {
+			t.Fatalf("first change %+v", a)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("no first assignment")
+	}
+	gen := f.AssignPlacement("photos", "photos-ingest", "cpu", rl.PlacementReasonNoCapableGPU)
+	select {
+	case a := <-p.Changes():
+		if a.Device != "cpu" || a.Reason != rl.PlacementReasonNoCapableGPU || a.Generation != gen {
+			t.Fatalf("second change %+v", a)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no second assignment")
+	}
+	if cur := p.Current(); cur.Reason != rl.PlacementReasonNoCapableGPU {
+		t.Fatalf("Current = %+v", cur)
+	}
+}
+
+// G1: bad details (400 invalid_placement to a body carrying them) must not
+// keep the group unregistered: the same round registers without details,
+// the group sends none for 10 min (one Error with the group and the core's
+// detail), then tries them again. Other groups of the client keep theirs.
+func TestPlacementDropsDetailsOn400InvalidPlacement(t *testing.T) {
+	f := leasetest.New(t)
+	f.SetPlacementFeatures(rl.PlacementFeatureCapDetails, rl.PlacementFeatureRawEstimates)
+	const detail = `invalid_placement: cap_details member "ocr" state "maybe"`
+	f.Respond(func(r leasetest.Recorded) (int, any, bool) {
+		if r.Method == http.MethodPut && strings.HasSuffix(r.Path, "/photos-ingest") && hasDetails(r.Body) {
+			return http.StatusBadRequest, map[string]any{"success": 4000, "message": detail, "error_code": "invalid_placement"}, true
+		}
+		return 0, nil, false
+	})
+	opts := photosOpts(f)
+	logs := observed(&opts)
+	c := newClient(t, opts)
+	t.Cleanup(func() { c.Close(context.Background()) })
+	p := c.Placement(detailedSpec(ingestDetails), ingestState)
+	clk := rl.NewFakeClockForTest()
+	rl.SetPlacementClockForTest(p, clk)
+	otherSpec := detailedSpec(ingestDetails)
+	otherSpec.Group = "photos-other"
+	other := c.Placement(otherSpec, ingestState)
+	oclk := rl.NewFakeClockForTest()
+	rl.SetPlacementClockForTest(other, oclk)
+	p.Start(context.Background())
+
+	groupPuts := func(group string) []leasetest.Recorded {
+		var out []leasetest.Recorded
+		for _, put := range placementPuts(f) {
+			if strings.HasSuffix(put.Path, "/"+group) {
+				out = append(out, put)
+			}
+		}
+		return out
+	}
+
+	// Same round: refused details, accepted registration without them.
+	eventually(t, 2*time.Second, func() bool { return p.Current().Reason == rl.PlacementReasonStandard }, "the round did not register")
+	puts := groupPuts("photos-ingest")
+	if len(puts) != 2 || !hasDetails(puts[0].Body) || hasDetails(puts[1].Body) {
+		t.Fatalf("first round PUTs = %v, want with then without details", puts)
+	}
+	// Without details the body is the new format minus the two fields,
+	// which is byte for byte the legacy body.
+	var keys []string
+	for k := range puts[1].Body {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	if got := strings.Join(keys, ","); got != "active,caps,current,estimates,no_cpu_when_gpu,pid,shared_with,tier,weight" {
+		t.Fatalf("resent body keys = %s", got)
+	}
+	if !f.Placement("photos", "photos-ingest").Registered {
+		t.Fatal("the registration without details was not taken")
+	}
+	errs := placementLogs(logs, zapcore.ErrorLevel)
+	if len(errs) != 1 {
+		t.Fatalf("%d error lines, want 1: %+v", len(errs), errs)
+	}
+	if m := errs[0].ContextMap(); m["group"] != "photos-ingest" || m["detail"] != detail || m["error_code"] != "invalid_placement" {
+		t.Fatalf("error fields = %v", m)
+	}
+	if n := len(placementLogs(logs, zapcore.WarnLevel)); n != 0 {
+		t.Fatalf("%d warnings, want none", n)
+	}
+
+	// Another group of the same client keeps sending its details.
+	other.Start(context.Background())
+	eventually(t, 2*time.Second, func() bool { return other.Current().Reason == rl.PlacementReasonStandard }, "other group not registered")
+	if op := groupPuts("photos-other"); len(op) != 1 || !hasDetails(op[0].Body) {
+		t.Fatalf("other group PUTs = %v, want one with details", op)
+	}
+
+	// Just under 10 min: no details from this group, no new Error.
+	stepClock(t, clk, 9*time.Minute+50*time.Second, 10*time.Second)
+	eventually(t, 2*time.Second, func() bool { return len(groupPuts("photos-ingest")) >= 2+29 }, "group not renewed")
+	for i, put := range groupPuts("photos-ingest")[1:] {
+		if hasDetails(put.Body) {
+			t.Fatalf("PUT %d within 10 min carried details", i+1)
+		}
+	}
+	if n := len(placementLogs(logs, zapcore.ErrorLevel)); n != 1 {
+		t.Fatalf("%d error lines during the hold, want 1", n)
+	}
+
+	// After 10 min the details are tried again (refused again: one more Error).
+	before := len(groupPuts("photos-ingest"))
+	stepClock(t, clk, 30*time.Second, 10*time.Second)
+	eventually(t, 2*time.Second, func() bool {
+		for _, put := range groupPuts("photos-ingest")[before:] {
+			if hasDetails(put.Body) {
+				return true
+			}
+		}
+		return false
+	}, "details not tried again after 10 min")
+	eventually(t, 2*time.Second, func() bool { return len(placementLogs(logs, zapcore.ErrorLevel)) == 2 }, "no Error for the second hold")
+	if cur := p.Current(); cur.Reason != rl.PlacementReasonStandard {
+		t.Fatalf("Current = %+v", cur)
+	}
+	noFailOpenWording(t, logs)
+}
+
+// Review L2: when the registration without details is refused too, the
+// details were not the cause: no details hold and no Error blaming them;
+// the rejection is logged as before and the next round sends the details.
+func TestPlacementDetailsKeptWhenResendAlsoRefused(t *testing.T) {
+	f := leasetest.New(t)
+	f.SetPlacementFeatures(rl.PlacementFeatureCapDetails, rl.PlacementFeatureRawEstimates)
+	f.Respond(func(r leasetest.Recorded) (int, any, bool) {
+		if r.Method == http.MethodPut {
+			return http.StatusBadRequest, map[string]any{"success": 4000, "message": `invalid_placement: tier "urgent"`, "error_code": "invalid_placement"}, true
+		}
+		return 0, nil, false
+	})
+	opts := photosOpts(f)
+	logs := observed(&opts)
+	c := newClient(t, opts)
+	t.Cleanup(func() { c.Close(context.Background()) })
+	p := c.Placement(detailedSpec(ingestDetails), ingestState)
+	clk := rl.NewFakeClockForTest()
+	rl.SetPlacementClockForTest(p, clk)
+	p.Start(context.Background())
+
+	eventually(t, 2*time.Second, func() bool { return len(placementPuts(f)) == 2 && clk.Waiters() >= 1 }, "first round not over")
+	puts := placementPuts(f)
+	if !hasDetails(puts[0].Body) || hasDetails(puts[1].Body) {
+		t.Fatalf("first round PUTs = %v, want with then without details", puts)
+	}
+	errs := placementLogs(logs, zapcore.ErrorLevel)
+	if len(errs) != 1 || strings.Contains(errs[0].Message, "capability details") || errs[0].ContextMap()["error_code"] != "invalid_placement" {
+		t.Fatalf("error lines = %+v, want one plain rejection", errs)
+	}
+	stepClock(t, clk, 20*time.Second, 20*time.Second)
+	eventually(t, 2*time.Second, func() bool { return len(placementPuts(f)) == 4 }, "no second round")
+	if puts := placementPuts(f); !hasDetails(puts[2].Body) {
+		t.Fatalf("second round dropped the details: %v", puts[2].Body)
+	}
+	for _, e := range logs.All() {
+		if strings.Contains(e.Message, "capability details") {
+			t.Fatalf("a line blames the details: %q", e.Message)
+		}
+	}
+}
+
+// Review L3: a raw estimate for a device outside Caps is dropped with a
+// warning, at most once an hour per group and device.
+func TestPlacementWarnsDroppedRawEstimate(t *testing.T) {
+	f := leasetest.New(t)
+	f.SetPlacementFeatures(rl.PlacementFeatureCapDetails, rl.PlacementFeatureRawEstimates)
+	opts := photosOpts(f)
+	logs := observed(&opts)
+	c := newClient(t, opts)
+	t.Cleanup(func() { c.Close(context.Background()) })
+	d := ingestDetails()
+	d.RawEstimates["gpu.7"] = rl.RawEstimate{HostMB: 1}
+	d.RawEstimates["gpu.8"] = rl.RawEstimate{HostMB: 2}
+	p := c.Placement(detailedSpec(func() rl.PlacementDetails { return d }), ingestState)
+	clk := rl.NewFakeClockForTest()
+	rl.SetPlacementClockForTest(p, clk)
+	p.Start(context.Background())
+
+	dropped := func() map[string]int {
+		n := map[string]int{}
+		for _, e := range placementLogs(logs, zapcore.WarnLevel) {
+			m := e.ContextMap()
+			if m["group"] != "photos-ingest" {
+				t.Fatalf("warning without the group: %v", m)
+			}
+			n[m["device"].(string)]++
+		}
+		return n
+	}
+	eventually(t, 2*time.Second, func() bool { return p.Current().Reason == rl.PlacementReasonStandard }, "registration refused")
+	if n := dropped(); n["gpu.7"] != 1 || n["gpu.8"] != 1 || len(n) != 2 {
+		t.Fatalf("warnings per device = %v, want one each for gpu.7 and gpu.8", n)
+	}
+	stepClock(t, clk, 59*time.Minute+40*time.Second, 20*time.Second)
+	eventually(t, 2*time.Second, func() bool { return len(placementPuts(f)) >= 180 }, "group not renewed")
+	if n := dropped(); n["gpu.7"] != 1 || n["gpu.8"] != 1 {
+		t.Fatalf("warnings within the hour = %v, want still one each", n)
+	}
+	stepClock(t, clk, 20*time.Second, 20*time.Second)
+	eventually(t, 2*time.Second, func() bool { n := dropped(); return n["gpu.7"] == 2 && n["gpu.8"] == 2 }, "no warning after an hour")
+	for _, put := range placementPuts(f) {
+		raw, _ := put.Body["raw_estimates"].(map[string]any)
+		if _, ok := raw["gpu.7"]; ok {
+			t.Fatal("gpu.7 sent")
 		}
 	}
 }

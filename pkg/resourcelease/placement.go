@@ -2,6 +2,7 @@ package resourcelease
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -29,6 +30,35 @@ const (
 // PlacementEstimate is what a group needs on one device, in MB.
 type PlacementEstimate struct{ RamMB, VramMB uint64 }
 
+// CapDetail is what a group can do on one device with one runtime: the
+// capability state of each of its members, the threshold every member must
+// reach for the core to keep the device in the group's caps, and the
+// evidence behind it. Field names and meaning are the core's (placement
+// PUT cap_details).
+type CapDetail struct {
+	Device      string            // "cpu", "gpu.N" or "npu.<pci>" (npu items are only shown)
+	Runtime     string            // e.g. "openvino", "ort-openvino", "llamacpp:vulkan"; [a-z0-9:._-]{1,64}
+	Threshold   string            // CapAvailable / CapLoadable / CapVerified
+	Members     map[string]string // member name ([a-z0-9_]{1,32}) -> Cap* state; 1 to 8 members
+	Fingerprint string            // driver/runtime/model fingerprint, at most 80 characters
+	LastError   string            // last normalised load error; the core cuts it at 256 characters
+	UnitsPerMin float64           // measured throughput; 0 = not measured (not sent)
+}
+
+// RawEstimate is what a group needs on one device before the core's
+// memory-domain folding, in MiB: HostMB of host memory, DeviceMB of device
+// memory. The core folds it by the device's memory domain and then ignores
+// the group's PlacementEstimate for that device.
+type RawEstimate struct{ HostMB, DeviceMB uint64 }
+
+// PlacementDetails is the per-registration capability part of a group: at
+// most 16 CapDetails, and RawEstimates keyed by devices of Caps (others are
+// dropped). Empty parts are not sent.
+type PlacementDetails struct {
+	CapDetails   []CapDetail
+	RawEstimates map[string]RawEstimate
+}
+
 // PlacementSpec describes a placement group. It does not change after
 // Client.Placement (the SDK keeps its own copy).
 type PlacementSpec struct {
@@ -38,6 +68,16 @@ type PlacementSpec struct {
 	Estimates    map[string]PlacementEstimate // per device of Caps
 	NoCPUWhenGPU bool                         // never fall back to cpu while a gpu is in Caps
 	LocalDefault string                       // device used when the core is unreachable or does not support placements
+
+	// Details, when not nil, is read before every registration; its parts
+	// are sent only to a core declaring the matching placement feature
+	// (Client.coreFeatures), and never for 10 min after a core refused them
+	// with 400 invalid_body. When the core refuses them with 400
+	// invalid_placement (bad details), the same round registers without
+	// them and the group sends none for 10 min (one Error with the core's
+	// detail). A nil Details (the 3B1 behaviour) sends the 3B1 body and
+	// never reads the overview.
+	Details func() PlacementDetails
 }
 
 // PlacementState is the live part of a registration, read from the state
@@ -134,6 +174,8 @@ type Placement struct {
 	failing     bool                 // an outage (unreachable / disabled core) was logged and not yet recovered
 	streak      map[string]bool      // failure kinds logged since the last core answer
 	lastLog     map[string]time.Time // last line per failure kind (Options.WarnEvery throttle)
+	noDetails   time.Time            // the group sends no Details before this (the core refused them)
+	rawDropped  map[string]time.Time // last warning per raw estimate device dropped (outside Caps)
 }
 
 // Placement returns the handle of group spec.Group; nothing is sent before
@@ -151,15 +193,16 @@ func (c *Client) Placement(spec PlacementSpec, state func() PlacementState) *Pla
 	}
 	spec.Estimates = est
 	p := &Placement{
-		c:       c,
-		spec:    spec,
-		state:   state,
-		path:    placementPath(c.opts.Client, spec.Group),
-		clock:   realClock{},
-		changes: make(chan Assignment, 1),
-		kick:    make(chan struct{}, 1),
-		streak:  map[string]bool{},
-		lastLog: map[string]time.Time{},
+		c:          c,
+		spec:       spec,
+		state:      state,
+		path:       placementPath(c.opts.Client, spec.Group),
+		clock:      realClock{},
+		changes:    make(chan Assignment, 1),
+		kick:       make(chan struct{}, 1),
+		streak:     map[string]bool{},
+		lastLog:    map[string]time.Time{},
+		rawDropped: map[string]time.Time{},
 	}
 	p.cur = p.localDefault()
 	if strings.TrimSpace(spec.Group) == "" {
@@ -437,9 +480,27 @@ func (p *Placement) register(ctx context.Context) error {
 		st.PID = os.Getpid()
 	}
 	seq := p.seq()
-	rctx, cancel := p.c.bookkeeping(ctx)
-	defer cancel()
-	data, noContent, err := p.c.send(rctx, http.MethodPut, p.path, registerBody(p.spec, st))
+	body, detailed := p.registration(ctx, st)
+	data, noContent, err := p.put(ctx, body)
+	if detailed && rejectionCode(err) == codeInvalidBody {
+		// An older core: it does not know the new fields. Register with
+		// the 3B1 body in this same round, and keep to it for a while.
+		p.fallBackToLegacy(err)
+		data, noContent, err = p.put(ctx, registerBody(p.spec, st))
+	} else if detailed && rejectionCode(err) == codeInvalidPlacement {
+		// The core knows the fields but refused this group's details: do
+		// not let bad details keep the group unregistered. Register
+		// without them in this same round (the new body minus the two
+		// fields is the 3B1 body). Only when that goes through were the
+		// details the cause: they are then left out for a while;
+		// otherwise the rejection below is logged as usual and the next
+		// round sends them again.
+		refused := err
+		data, noContent, err = p.put(ctx, registerBody(p.spec, st))
+		if err == nil {
+			p.dropDetails(refused)
+		}
+	}
 	if err == nil && noContent {
 		err = fmt.Errorf("%w: registration answer without an assignment", ErrUnavailable)
 	}
@@ -456,6 +517,130 @@ func (p *Placement) register(ctx context.Context) error {
 	p.recovered()
 	p.apply(a, seq)
 	return nil
+}
+
+// Error codes of a refused placement PUT the SDK handles itself:
+// codeInvalidBody, a body the core cannot decode (an unknown field
+// included); codeInvalidPlacement, a body it decodes but refuses (bad
+// capability details among others).
+const (
+	codeInvalidBody      = "invalid_body"
+	codeInvalidPlacement = "invalid_placement"
+)
+
+// detailsHold is how long a group sends no Details after the core refused
+// them with 400 invalid_placement.
+const detailsHold = 10 * time.Minute
+
+// put sends one registration PUT bounded by Options.BookkeepingTimeout.
+func (p *Placement) put(ctx context.Context, body map[string]any) (json.RawMessage, bool, error) {
+	rctx, cancel := p.c.bookkeeping(ctx)
+	defer cancel()
+	return p.c.send(rctx, http.MethodPut, p.path, body)
+}
+
+// registration is the PUT body for st: the 3B1 body, plus the details
+// parts the core declared when the spec has Details and no legacy hold
+// runs. detailed reports whether any new field was added.
+func (p *Placement) registration(ctx context.Context, st PlacementState) (body map[string]any, detailed bool) {
+	body = registerBody(p.spec, st)
+	if p.spec.Details == nil {
+		return body, false
+	}
+	now := p.clock.Now()
+	p.mu.Lock()
+	off := now.Before(p.noDetails)
+	p.mu.Unlock()
+	if off || p.c.legacyHeld(now) {
+		return body, false
+	}
+	features := p.c.coreFeatures(ctx, now)
+	if !hasFeature(features, PlacementFeatureCapDetails) && !hasFeature(features, PlacementFeatureRawEstimates) {
+		return body, false
+	}
+	d, ok := p.details()
+	if !ok {
+		return body, false
+	}
+	added, dropped := detailedBody(body, p.spec, d, features)
+	p.warnDroppedRaw(dropped)
+	return body, added
+}
+
+// rawDropWarnEvery throttles the warning about one dropped raw estimate.
+const rawDropWarnEvery = time.Hour
+
+// warnDroppedRaw warns about raw estimates for devices outside Caps (not
+// sent), at most once an hour per device.
+func (p *Placement) warnDroppedRaw(devices []string) {
+	now := p.clock.Now()
+	for _, dev := range devices {
+		p.mu.Lock()
+		last, seen := p.rawDropped[dev]
+		due := !seen || now.Sub(last) >= rawDropWarnEvery
+		if due {
+			p.rawDropped[dev] = now
+		}
+		p.mu.Unlock()
+		if due {
+			p.c.logger().Warn("resource placement: raw estimate for a device outside the group's caps not sent",
+				zap.String("client", p.c.opts.Client), zap.String("group", p.spec.Group), zap.String("device", dev))
+		}
+	}
+}
+
+// details reads spec.Details; a panicking callback is logged (at most once
+// per Options.WarnEvery) and the registration goes without details.
+func (p *Placement) details() (d PlacementDetails, ok bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			d, ok = PlacementDetails{}, false
+			p.logDetailsPanic(r)
+		}
+	}()
+	return p.spec.Details(), true
+}
+
+func (p *Placement) logDetailsPanic(r any) {
+	const kind = "details_panic"
+	every := p.c.opts.WarnEvery
+	if every <= 0 {
+		every = defaultWarnEvery
+	}
+	now := p.clock.Now()
+	p.mu.Lock()
+	if last, seen := p.lastLog[kind]; seen && now.Sub(last) < every {
+		p.mu.Unlock()
+		return
+	}
+	p.lastLog[kind] = now
+	p.mu.Unlock()
+	p.c.logger().Error("resource placement: capability details callback panicked; registering without details",
+		zap.String("client", p.c.opts.Client), zap.String("group", p.spec.Group), zap.Any("panic", r))
+}
+
+// fallBackToLegacy starts (or extends) the 10 min legacy-body hold after
+// the core refused the new fields; one warning per hold.
+func (p *Placement) fallBackToLegacy(err error) {
+	if !p.c.holdLegacy(p.clock.Now()) {
+		return
+	}
+	p.c.logger().Warn("resource placement: the core does not accept capability details; registering with the legacy body for 10 min",
+		zap.String("client", p.c.opts.Client), zap.String("group", p.spec.Group),
+		zap.String("error_code", codeInvalidBody), zap.Error(err))
+}
+
+// dropDetails leaves this group's Details out for 10 min after the core
+// refused them with 400 invalid_placement and took the registration
+// without them, and logs it with the core's detail. Only the register loop sends Details and none are sent during
+// the hold, so this runs (and logs) once per hold.
+func (p *Placement) dropDetails(err error) {
+	p.mu.Lock()
+	p.noDetails = p.clock.Now().Add(detailsHold)
+	p.mu.Unlock()
+	p.c.logger().Error("resource placement: the core refused this group's capability details; registering without them for 10 min",
+		zap.String("client", p.c.opts.Client), zap.String("group", p.spec.Group),
+		zap.String("error_code", codeInvalidPlacement), zap.String("detail", rejectionMessage(err)))
 }
 
 func (p *Placement) pollLoop(ctx context.Context, registered <-chan struct{}) {

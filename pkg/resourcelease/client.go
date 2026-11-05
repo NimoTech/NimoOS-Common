@@ -41,6 +41,9 @@ type Client struct {
 	// placements holds the Placement handles Close unregisters.
 	placements map[*Placement]struct{}
 
+	// features is what the core declares for placement registrations.
+	features featureState
+
 	// handoffMu serialises the handoff file operations. handoffProcessed:
 	// ReleaseHandoff took over the file a previous process left;
 	// handoffWritten: Close wrote this process' own file.

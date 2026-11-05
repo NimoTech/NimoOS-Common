@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -22,15 +23,18 @@ import (
 )
 
 const (
-	leasesPath  = "/v1/resources/leases"
-	maxLongPoll = 30 * time.Second
+	leasesPath   = "/v1/resources/leases"
+	overviewPath = "/v1/resources/overview"
+	maxLongPoll  = 30 * time.Second
 )
 
 // Recorded is one request the fake core received. Body is nil when the
-// request had no body (or a body that is not a JSON object).
+// request had no body (or a body that is not a JSON object); Raw is the
+// body as received (nil when empty).
 type Recorded struct {
 	Method, Path, Query string
 	Body                map[string]any
+	Raw                 []byte
 }
 
 type fakeLease struct {
@@ -50,6 +54,8 @@ type fakeLease struct {
 //	                                              wait_ms&wait_for=release long-polls a held one
 //	POST   /v1/resources/leases/{id}/heartbeat -> 200 envelope
 //	DELETE /v1/resources/leases/{id}           -> 204
+//	GET    /v1/resources/overview              -> 200 envelope {"placement":{"features":[...]}}
+//	                                              (features only after SetPlacementFeatures)
 //
 // Unknown ids answer 404 {"success":90002}. The placement routes are those
 // of the core (see servePlacement). Lease ids look like "<n>-fake".
@@ -77,6 +83,7 @@ type FakeCore struct {
 
 	placements    map[string]*fakePlacement // by "<client>/<group>"
 	placementsOff bool
+	features      []string // placement.features of the overview; nil = an older core
 }
 
 // New starts a fake core, writes its URL to <t.TempDir()>/nimoos.url and
@@ -203,6 +210,7 @@ func (f *FakeCore) serve(w http.ResponseWriter, r *http.Request) {
 	raw, _ := io.ReadAll(r.Body)
 	rec := Recorded{Method: r.Method, Path: r.URL.Path, Query: r.URL.RawQuery}
 	if len(raw) > 0 {
+		rec.Raw = raw
 		var body map[string]any
 		if json.Unmarshal(raw, &body) == nil {
 			rec.Body = body
@@ -237,6 +245,8 @@ func (f *FakeCore) serve(w http.ResponseWriter, r *http.Request) {
 	}
 
 	switch {
+	case r.Method == http.MethodGet && rec.Path == overviewPath:
+		f.overview(w)
 	case strings.HasPrefix(rec.Path, resourcelease.PlacementsPath+"/"):
 		f.servePlacement(w, r, rec, raw)
 	case r.Method == http.MethodPost && rec.Path == leasesPath:
@@ -598,6 +608,40 @@ func (f *FakeCore) PlacementsUnsupported(on bool) {
 	f.placementsOff = on
 }
 
+// SetPlacementFeatures makes the overview declare these placement features
+// (resourcelease.PlacementFeatureCapDetails, ...), and the placement PUT
+// accept the fields of the declared ones. No feature at all (the default)
+// is an older core: the overview has no placement.features and a PUT with
+// cap_details or raw_estimates is refused 400 invalid_body like any unknown
+// field.
+func (f *FakeCore) SetPlacementFeatures(features ...string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.features = append([]string(nil), features...)
+}
+
+// overview answers the placement part of GET /v1/resources/overview.
+func (f *FakeCore) overview(w http.ResponseWriter) {
+	f.mu.Lock()
+	placement := map[string]any{}
+	if len(f.features) > 0 {
+		placement["features"] = append([]string(nil), f.features...)
+	}
+	f.mu.Unlock()
+	writeOK(w, map[string]any{"placement": placement})
+}
+
+func (f *FakeCore) declares(feature string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, x := range f.features {
+		if x == feature {
+			return true
+		}
+	}
+	return false
+}
+
 // Down simulates an unreachable core: on rewrites URLFile to an address
 // nobody listens on and cuts every open connection (pending long-polls
 // fail); off writes the server's URL back. BaseURL clients are not affected
@@ -643,8 +687,12 @@ func (f *FakeCore) placementLocked(client, group string) *fakePlacement {
 //	POST   .../{client}/{group}/ack                        -> 200 envelope, the assignment
 //	DELETE .../{client}/{group}                            -> 204
 //
-// A body the core refuses answers 400 {"success":4000}: unknown fields,
-// weight outside high/low/light, a cap that is neither "cpu" nor "gpu.N"
+// A body the core refuses answers 400 {"success":4000} with the core's
+// error_code: unknown fields invalid_body (cap_details and raw_estimates
+// are unknown fields unless SetPlacementFeatures declared them), weight
+// outside high/low/light bad_weight, and invalid_placement for an unknown
+// tier, an estimate or raw estimate outside caps and capability details
+// breaking the frozen limits; besides, a cap that is neither "cpu" nor "gpu.N"
 // (an NPU cap with error_code npu_not_placeable), an estimate for a device
 // outside caps, an unknown tier. Any gpu.N is accepted (the core checks it
 // against its device snapshot). The first registration of a group without
@@ -703,6 +751,30 @@ type placementPutBody struct {
 	SharedWith   string `json:"shared_with"`
 }
 
+// placementCapDetail is one cap_details item the core accepts.
+type placementCapDetail struct {
+	Device      string            `json:"device"`
+	Runtime     string            `json:"runtime"`
+	Threshold   string            `json:"threshold"`
+	Members     map[string]string `json:"members"`
+	Fingerprint string            `json:"fingerprint"`
+	LastError   string            `json:"last_error"`
+	UnitsPerMin float64           `json:"units_per_min"`
+}
+
+// placementRawEstimate is one raw_estimates value the core accepts.
+type placementRawEstimate struct {
+	HostMB   uint64 `json:"host_mb"`
+	DeviceMB uint64 `json:"device_mb"`
+}
+
+// placementPutBodyV2 is the PUT body of a core declaring both features.
+type placementPutBodyV2 struct {
+	placementPutBody
+	CapDetails   []placementCapDetail            `json:"cap_details"`
+	RawEstimates map[string]placementRawEstimate `json:"raw_estimates"`
+}
+
 // placementAckBody is the ack body the core accepts.
 type placementAckBody struct {
 	Generation     int64  `json:"generation"`
@@ -723,40 +795,97 @@ func decodeStrict(raw []byte, v any) error {
 }
 
 // invalidPlacement returns the error code and message of a refused PUT
-// body, or "" when the core accepts it.
-func invalidPlacement(raw []byte) (code, msg string) {
-	var b placementPutBody
-	if err := decodeStrict(raw, &b); err != nil {
-		return "", err.Error()
+// body, or "" when the core accepts it. capDetails / rawEstimates: the
+// core declared that feature (its field is known).
+func invalidPlacement(raw []byte, capDetails, rawEstimates bool) (code, msg string) {
+	var v2 placementPutBodyV2
+	if err := decodeStrict(raw, &v2); err != nil {
+		return "invalid_body", err.Error()
+	}
+	var fields map[string]json.RawMessage
+	_ = json.Unmarshal(raw, &fields)
+	if _, ok := fields["cap_details"]; ok && !capDetails {
+		return "invalid_body", `json: unknown field "cap_details"`
+	}
+	if _, ok := fields["raw_estimates"]; ok && !rawEstimates {
+		return "invalid_body", `json: unknown field "raw_estimates"`
+	}
+	b := v2.placementPutBody
+	// The checks and their order are the core's (RegisterPlacement, then
+	// validateCapDetails); device ids are not checked against a snapshot.
+	switch b.Weight {
+	case resourcelease.PlacementWeightHigh, resourcelease.PlacementWeightLow, resourcelease.PlacementWeightLight:
+	default:
+		return "bad_weight", "weight " + strconv.Quote(b.Weight)
 	}
 	switch b.Tier {
 	case "", "interactive", "user_batch", "auto_batch", "maintenance":
 	default:
-		return "", "tier " + strconv.Quote(b.Tier)
-	}
-	switch b.Weight {
-	case resourcelease.PlacementWeightHigh, resourcelease.PlacementWeightLow, resourcelease.PlacementWeightLight:
-	default:
-		return "", "weight " + strconv.Quote(b.Weight)
+		return "invalid_placement", "tier " + strconv.Quote(b.Tier)
 	}
 	caps := map[string]bool{}
 	for _, c := range b.Caps {
-		switch {
-		case strings.HasPrefix(c, "npu"):
-			return "npu_not_placeable", "cap " + strconv.Quote(c)
-		case c == "cpu", isGPUID(c):
-		default:
-			return "", "cap " + strconv.Quote(c)
-		}
 		caps[c] = true
 	}
 	for dev := range b.Estimates {
 		if !caps[dev] {
-			return "", "estimate for " + strconv.Quote(dev) + " outside caps"
+			return "invalid_placement", "estimate for " + strconv.Quote(dev) + " outside caps"
+		}
+	}
+	for dev := range v2.RawEstimates {
+		if !caps[dev] {
+			return "invalid_placement", "raw estimate for " + strconv.Quote(dev) + " outside caps"
+		}
+	}
+	for _, c := range b.Caps {
+		switch {
+		case c == "cpu":
+		case strings.HasPrefix(c, "npu"):
+			return "npu_not_placeable", "cap " + strconv.Quote(c)
+		case !isGPUID(c):
+			return "unknown_device", "cap " + strconv.Quote(c)
+		}
+	}
+	if len(v2.CapDetails) > 16 {
+		return "invalid_placement", "more than 16 cap_details"
+	}
+	for _, d := range v2.CapDetails {
+		if !capRuntimeRe.MatchString(d.Runtime) {
+			return "invalid_placement", "cap_details runtime " + strconv.Quote(d.Runtime)
+		}
+		switch d.Threshold {
+		case resourcelease.CapAvailable, resourcelease.CapLoadable, resourcelease.CapVerified:
+		default:
+			return "invalid_placement", "cap_details threshold " + strconv.Quote(d.Threshold)
+		}
+		if len(d.Members) == 0 || len(d.Members) > 8 {
+			return "invalid_placement", "cap_details members of " + strconv.Quote(d.Device)
+		}
+		for name, st := range d.Members {
+			switch st {
+			case resourcelease.CapUnsupported, resourcelease.CapAvailable, resourcelease.CapLoadable, resourcelease.CapVerified:
+			default:
+				return "invalid_placement", "cap_details member state " + strconv.Quote(st)
+			}
+			if !capMemberRe.MatchString(name) {
+				return "invalid_placement", "cap_details member " + strconv.Quote(name)
+			}
+		}
+		if len(d.Fingerprint) > 80 {
+			return "invalid_placement", "cap_details fingerprint longer than 80"
+		}
+		if !(d.UnitsPerMin >= 0) {
+			return "invalid_placement", "cap_details units_per_min of " + strconv.Quote(d.Device)
 		}
 	}
 	return "", ""
 }
+
+// The core's patterns of a cap_details runtime and member name.
+var (
+	capRuntimeRe = regexp.MustCompile(`^[a-z0-9:._-]{1,64}$`)
+	capMemberRe  = regexp.MustCompile(`^[a-z0-9_]{1,32}$`)
+)
 
 func isGPUID(s string) bool {
 	n := strings.TrimPrefix(s, "gpu.")
@@ -772,7 +901,8 @@ func isGPUID(s string) bool {
 }
 
 func (f *FakeCore) placementPut(w http.ResponseWriter, client, group string, raw []byte) {
-	if code, msg := invalidPlacement(raw); msg != "" {
+	if code, msg := invalidPlacement(raw, f.declares(resourcelease.PlacementFeatureCapDetails),
+		f.declares(resourcelease.PlacementFeatureRawEstimates)); msg != "" {
 		body := map[string]any{"success": invalidParams, "message": "invalid placement: " + msg}
 		if code != "" {
 			body["error_code"] = code

@@ -1,6 +1,7 @@
 package resourcelease
 
 import (
+	"context"
 	"sync"
 	"time"
 )
@@ -142,4 +143,9 @@ func (f *FakeClockForTest) Waiters() int {
 // SetPlacementClockForTest makes p use clk; call it before Start.
 func SetPlacementClockForTest(p *Placement, clk *FakeClockForTest) {
 	p.clock = clk
+}
+
+// CoreFeaturesForTest is c.coreFeatures at now.
+func CoreFeaturesForTest(c *Client, ctx context.Context, now time.Time) []string {
+	return c.coreFeatures(ctx, now)
 }
