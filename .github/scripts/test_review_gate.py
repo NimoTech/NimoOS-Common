@@ -47,6 +47,12 @@ class GatePolicyTests(unittest.TestCase):
     def test_actual_native_clear_result_passes(self):
         self.assertEqual(self.state(cs=clean()), "success")
 
+    def test_summary_wrapped_in_details_passes(self):
+        cs = clean()
+        marker, table = cs[0]["body"].split("\n", 1)
+        cs[0]["body"] = marker + "\n\n<details>\n<summary><strong>Codex Review Summary</strong></summary>\n\n" + table + "\n</details>"
+        self.assertEqual(self.state(cs=cs), "success")
+
     def test_completed_alone_never_passes(self):
         self.assertEqual(self.state(cs=clean()[:1]), "pending")
 
@@ -448,6 +454,17 @@ class FinalPublishSecurityTests(unittest.TestCase):
         cs=api.bind_comments(clean(),different)
         p=pr();p['head']['sha']=different
         self.assertEqual(decision(p,[],cs,[])[0],'pending')
+
+    def test_wrapped_summary_is_bound_and_passes_end_to_end(self):
+        api=GitHub.__new__(GitHub)
+        api.repo='owner/repo'
+        api.call=lambda path: {'sha':SHA}
+        cs=clean()
+        marker,table=cs[0]['body'].split('\n',1)
+        cs[0]['body']=marker+'\n\n<details>\n<summary>Codex Review Summary</summary>\n\n'+table+'\n</details>'
+        del cs[0]['verified_commit_id']
+        del cs[1]['verified_commit_id']
+        self.assertEqual(decision(pr(),[],api.bind_comments(cs,SHA),[])[0],'success')
 
     def test_ambiguous_github_commit_resolution_fails_closed(self):
         api=GitHub.__new__(GitHub);api.repo='owner/repo'

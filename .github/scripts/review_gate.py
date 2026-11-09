@@ -168,7 +168,8 @@ def decision(pr, reviews, comments, threads, reactions=()):
     if not summaries:
         return "pending", "Awaiting a Codex review or a named human approval."
     summary = max(summaries, key=lambda c: (stamp(c.get("updated_at", c["created_at"])), c["id"]))
-    row = next((line for line in public_body(summary["body"]).splitlines()
+    # Codex now wraps the whole summary, table included, in <details>.
+    row = next((line for line in (summary["body"] or "").splitlines()
                 if re.match(r"^\|\s*.*\*\*Code Review\*\*\s*\|", line)), "")
     columns = row.split("|")
     if len(columns) < 5:
@@ -416,12 +417,13 @@ class GitHub:
         for comment in comments:
             if not bot(comment["user"], CODEX):
                 continue
-            body = public_body(comment.get("body"))
+            body = comment.get("body") or ""
             if body.startswith("<!-- codex-pull-request-review-summary -->"):
+                # The whole summary may be inside <details>, as in decision().
                 row = next((line for line in body.splitlines() if "**Code Review**" in line), "")
                 found = re.search(TICK + r"([0-9a-f]{7,40})" + TICK, row)
             else:
-                found = re.search(r"\*\*Reviewed commit:\*\*\s*" + TICK + r"([0-9a-f]{7,40})" + TICK, body)
+                found = re.search(r"\*\*Reviewed commit:\*\*\s*" + TICK + r"([0-9a-f]{7,40})" + TICK, public_body(body))
             if found and matches(found.group(1), sha):
                 short = found.group(1)
                 if short not in resolved:
