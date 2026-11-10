@@ -43,12 +43,18 @@ const (
 // defaultHTTPClient is used when Options.HTTPClient is nil.
 var defaultHTTPClient = &http.Client{Timeout: defaultHTTPTimeout}
 
-// leaseWire is the lease object of a core response (envelope.data).
+// leaseWire is the lease object of a core response (envelope.data). The
+// pace fields are the core's machine-level background pace (see paceOf); an
+// older core sends none of them. They stay raw so that a malformed pace
+// never makes the lease itself undecodable.
 type leaseWire struct {
-	ID               string `json:"id"`
-	State            string `json:"state"`
-	Device           string `json:"device"`
-	ReleaseRequested bool   `json:"release_requested"`
+	ID               string          `json:"id"`
+	State            string          `json:"state"`
+	Device           string          `json:"device"`
+	ReleaseRequested bool            `json:"release_requested"`
+	Pace             json.RawMessage `json:"pace"`
+	BgConcurrencyPct json.RawMessage `json:"bg_concurrency_pct"`
+	PaceReason       json.RawMessage `json:"pace_reason"`
 }
 
 type envelope struct {
@@ -334,7 +340,8 @@ func rejectionMessage(err error) string {
 
 // do sends one lease request and decodes the lease of the answer: a
 // leaseWire for 2xx (an empty one for 204), else the error send classified.
-// A 2xx answer without a lease id is ErrUnavailable.
+// A 2xx answer without a lease id is ErrUnavailable. Every lease answer
+// that carries a pace refreshes the client's pace (Client.Pace).
 func (c *Client) do(ctx context.Context, method, path string, body any) (*leaseWire, error) {
 	data, noContent, err := c.send(ctx, method, path, body)
 	if err != nil {
@@ -347,5 +354,6 @@ func (c *Client) do(ctx context.Context, method, path string, body any) (*leaseW
 	if err := json.Unmarshal(data, &lw); err != nil || lw.ID == "" {
 		return nil, fmt.Errorf("%w: response without a lease", ErrUnavailable)
 	}
+	c.notePace(&lw, time.Now())
 	return &lw, nil
 }

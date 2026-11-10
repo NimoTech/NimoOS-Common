@@ -64,10 +64,10 @@ func (l *Lease) markLost() {
 	}
 }
 
-// update writes State and ReleaseRequested of a core answer back to l,
-// unless l already ended on this side (released or lost): a late heartbeat
-// or poll answer must not bring a released lease back to held. It reports
-// whether it wrote.
+// update writes State, ReleaseRequested and (when the answer carries one)
+// the pace of a core answer back to l, unless l already ended on this side
+// (released or lost): a late heartbeat or poll answer must not bring a
+// released lease back to held. It reports whether it wrote.
 func (l *Lease) update(lw *leaseWire) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -76,6 +76,9 @@ func (l *Lease) update(lw *leaseWire) bool {
 	}
 	l.State = lw.State
 	l.ReleaseRequested = lw.ReleaseRequested
+	if p, ok := paceOf(lw, time.Now()); ok {
+		l.pace = p
+	}
 	return true
 }
 

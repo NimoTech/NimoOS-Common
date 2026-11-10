@@ -2,6 +2,7 @@ package resourcelease
 
 import (
 	"context"
+	"encoding/json"
 	"sync"
 	"time"
 )
@@ -148,4 +149,18 @@ func SetPlacementClockForTest(p *Placement, clk *FakeClockForTest) {
 // CoreFeaturesForTest is c.coreFeatures at now.
 func CoreFeaturesForTest(c *Client, ctx context.Context, now time.Time) []string {
 	return c.coreFeatures(ctx, now)
+}
+
+// AgeLeasePaceForTest moves the time l's pace was received back by d.
+func AgeLeasePaceForTest(l *Lease, d time.Duration) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.pace.At = l.pace.At.Add(-d)
+}
+
+// NotePaceForTest feeds c a lease answer carrying pace state (with pct and
+// reason) as if do had received it at at.
+func NotePaceForTest(c *Client, state string, pct int, reason string, at time.Time) {
+	enc := func(v any) json.RawMessage { b, _ := json.Marshal(v); return b }
+	c.notePace(&leaseWire{ID: "x", State: StateHeld, Pace: enc(state), BgConcurrencyPct: enc(pct), PaceReason: enc(reason)}, at)
 }

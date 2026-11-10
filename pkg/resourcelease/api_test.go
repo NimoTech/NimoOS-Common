@@ -31,12 +31,14 @@ var (
 	_ func(*Singleflight, context.Context, string, func(ctx context.Context) Result) (Result, bool) = (*Singleflight).Do
 	_ func(*Singleflight, string) bool                                                              = (*Singleflight).Withdraw
 
-	_ func(*Lease) (string, bool) = (*Lease).Snapshot
-	_ func(*Lease, string, *bool) = (*Lease).SetState
-	_ func(*Lease) *Lease         = (*Lease).Clone
-	_ func(*Lease) bool           = (*Lease).Usable
-	_ func(Result) *Lease         = Result.Compat
-	_ func() RetryPolicy          = DefaultRetry
+	_ func(*Lease) (string, bool)   = (*Lease).Snapshot
+	_ func(*Lease, string, *bool)   = (*Lease).SetState
+	_ func(*Lease) *Lease           = (*Lease).Clone
+	_ func(*Lease) bool             = (*Lease).Usable
+	_ func(Result) *Lease           = Result.Compat
+	_ func(*Lease) Pace             = (*Lease).Pace
+	_ func(*Client, time.Time) Pace = (*Client).Pace
+	_ func() RetryPolicy            = DefaultRetry
 
 	_ func(string) (Tier, bool)                   = ParseTier
 	_ func(Tier) int                              = TierRank

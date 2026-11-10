@@ -605,3 +605,58 @@ func TestFakeCorePlacementFeatures(t *testing.T) {
 		}
 	}
 }
+
+func TestFakeCoreSetPaceOnEveryLeaseAnswer(t *testing.T) {
+	f := New(t)
+	post := func() reply {
+		return call(t, f, http.MethodPost, "/v1/resources/leases", valid(map[string]any{"client": "photos", "task": "t", "tier": "interactive", "device_pref": []string{"gpu.0"}, "wait_ms": 0}))
+	}
+	paceKeys := []string{"pace", "bg_concurrency_pct", "pace_reason"}
+
+	// Default: an older core, no pace fields.
+	r := post()
+	for _, k := range paceKeys {
+		if _, ok := r.data[k]; ok {
+			t.Fatalf("default POST carries %s: %+v", k, r.data)
+		}
+	}
+	held, _ := r.data["id"].(string)
+
+	f.SetPace("slow", 50, "host_low")
+	f.QueueNext(0)
+	queued, _ := post().data["id"].(string)
+	want := map[string]any{"pace": "slow", "bg_concurrency_pct": 50.0, "pace_reason": "host_low"}
+	check := func(what string, r reply) {
+		t.Helper()
+		for k, v := range want {
+			if r.data[k] != v {
+				t.Fatalf("%s: %s = %v, want %v (%+v)", what, k, r.data[k], v, r.data)
+			}
+		}
+	}
+	check("GET held", call(t, f, http.MethodGet, "/v1/resources/leases/"+held, nil))
+	check("heartbeat held", call(t, f, http.MethodPost, "/v1/resources/leases/"+held+"/heartbeat", nil))
+	check("GET queued", call(t, f, http.MethodGet, "/v1/resources/leases/"+queued, nil))
+
+	// Coexist without a reason omits pace_reason; pct < 0 omits the pct.
+	f.SetPace("coexist", -1, "")
+	r = call(t, f, http.MethodGet, "/v1/resources/leases/"+held, nil)
+	if r.data["pace"] != "coexist" {
+		t.Fatalf("coexist GET = %+v", r.data)
+	}
+	if _, ok := r.data["pace_reason"]; ok {
+		t.Fatalf("coexist GET carries pace_reason: %+v", r.data)
+	}
+	if _, ok := r.data["bg_concurrency_pct"]; ok {
+		t.Fatalf("pct < 0 carries bg_concurrency_pct: %+v", r.data)
+	}
+
+	// Back to an older core.
+	f.SetPace("", 0, "")
+	r = call(t, f, http.MethodPost, "/v1/resources/leases/"+held+"/heartbeat", nil)
+	for _, k := range paceKeys {
+		if _, ok := r.data[k]; ok {
+			t.Fatalf("SetPace(\"\") heartbeat carries %s: %+v", k, r.data)
+		}
+	}
+}

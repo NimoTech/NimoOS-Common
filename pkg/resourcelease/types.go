@@ -99,6 +99,7 @@ type Lease struct {
 	owner    *Client // set by Acquire; nil for leases built by hand
 	workload string
 	pid      int
+	pace     Pace // latest pace an answer about l carried; guarded by mu
 }
 
 // Snapshot returns State and ReleaseRequested under the lease mutex.
@@ -121,14 +122,16 @@ func (l *Lease) SetState(state string, releaseRequested *bool) {
 
 // Clone returns a new lease with its own mutex, the same identity fields
 // (ID, Device, FailOpen, Rejected, Tier, owning client, workload, pid) and the
-// current State/ReleaseRequested. The KeepOnClose mark is registry
+// current State/ReleaseRequested and pace. The KeepOnClose mark is registry
 // bookkeeping keyed by lease id, so it applies to the clone and the original
 // alike. Clone of nil is nil.
 func (l *Lease) Clone() *Lease {
 	if l == nil {
 		return nil
 	}
-	state, rr := l.Snapshot()
+	l.mu.Lock()
+	state, rr, pace := l.State, l.ReleaseRequested, l.pace
+	l.mu.Unlock()
 	return &Lease{
 		ID:               l.ID,
 		Device:           l.Device,
@@ -140,6 +143,7 @@ func (l *Lease) Clone() *Lease {
 		owner:            l.owner,
 		workload:         l.workload,
 		pid:              l.pid,
+		pace:             pace,
 	}
 }
 

@@ -44,6 +44,9 @@ type Client struct {
 	// features is what the core declares for placement registrations.
 	features featureState
 
+	// pace is the latest pace a lease answer carried (guarded by mu).
+	pace Pace
+
 	// handoffMu serialises the handoff file operations. handoffProcessed:
 	// ReleaseHandoff took over the file a previous process left;
 	// handoffWritten: Close wrote this process' own file.
@@ -365,6 +368,7 @@ func (a *acquireRun) newLease(lw *leaseWire) *Lease {
 		workload:         a.r.Workload,
 		pid:              a.r.PID,
 	}
+	l.pace, _ = paceOf(lw, time.Now()) // no pace field: the zero Pace, read as coexist
 	if l.Device == "" {
 		l.Device = placeholderDevice(a.r)
 	}

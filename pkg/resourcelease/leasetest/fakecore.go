@@ -84,6 +84,12 @@ type FakeCore struct {
 	placements    map[string]*fakePlacement // by "<client>/<group>"
 	placementsOff bool
 	features      []string // placement.features of the overview; nil = an older core
+
+	// pace is the machine-level pace every lease answer carries; "" = an
+	// older core without the fields.
+	pace       string
+	pacePct    int
+	paceReason string
 }
 
 // New starts a fake core, writes its URL to <t.TempDir()>/nimoos.url and
@@ -194,6 +200,17 @@ func (f *FakeCore) Respond(fn func(r Recorded) (status int, body any, handled bo
 	f.respond = fn
 }
 
+// SetPace makes every lease answer (POST, GET, heartbeat; held and queued
+// alike, whatever the lease's tier) carry the core's machine-level pace:
+// pace = state, bg_concurrency_pct = pct (omitted when pct < 0) and
+// pace_reason = reason (omitted when ""). An empty state removes all three
+// fields, as an older core answers.
+func (f *FakeCore) SetPace(state string, pct int, reason string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.pace, f.pacePct, f.paceReason = state, pct, reason
+}
+
 // Lease builds a lease as Acquire would return it, for tests that need one
 // without a client. It has no owning client.
 func Lease(id, device, state string) *resourcelease.Lease {
@@ -288,7 +305,7 @@ func (f *FakeCore) create(w http.ResponseWriter, r *http.Request, rec Recorded) 
 	}
 	f.leases[l.id] = l
 	f.notifyLocked()
-	data := l.wire()
+	data := f.wireLocked(l)
 	hold := f.holdPost && l.state == resourcelease.StateQueued
 	f.mu.Unlock()
 	if hold {
@@ -318,7 +335,7 @@ func (f *FakeCore) holdQueued(w http.ResponseWriter, r *http.Request, id string,
 			return nil, false
 		}
 		if l.state != resourcelease.StateQueued {
-			data := l.wire()
+			data := f.wireLocked(l)
 			f.mu.Unlock()
 			return data, true
 		}
@@ -331,7 +348,7 @@ func (f *FakeCore) holdQueued(w http.ResponseWriter, r *http.Request, id string,
 			l, ok := f.leases[id]
 			var data map[string]any
 			if ok {
-				data = l.wire()
+				data = f.wireLocked(l)
 			}
 			f.mu.Unlock()
 			if !ok {
@@ -401,7 +418,7 @@ func (f *FakeCore) get(w http.ResponseWriter, r *http.Request, id string) {
 			return
 		}
 		if wait == 0 || ready(l) {
-			data := l.wire()
+			data := f.wireLocked(l)
 			f.mu.Unlock()
 			writeOK(w, data)
 			return
@@ -425,7 +442,7 @@ func (f *FakeCore) heartbeat(w http.ResponseWriter, id string) {
 	l, ok := f.leases[id]
 	var data map[string]any
 	if ok {
-		data = l.wire()
+		data = f.wireLocked(l)
 	}
 	f.mu.Unlock()
 	if !ok {
@@ -506,8 +523,20 @@ func invalidRequest(b map[string]any) string {
 	return ""
 }
 
-func (l *fakeLease) wire() map[string]any {
-	return map[string]any{"id": l.id, "state": l.state, "device": l.device, "release_requested": l.releaseRequested}
+// wireLocked is the lease object of an answer about l, with the pace fields
+// of SetPace; f.mu must be held.
+func (f *FakeCore) wireLocked(l *fakeLease) map[string]any {
+	data := map[string]any{"id": l.id, "state": l.state, "device": l.device, "release_requested": l.releaseRequested}
+	if f.pace != "" {
+		data["pace"] = f.pace
+		if f.pacePct >= 0 {
+			data["bg_concurrency_pct"] = f.pacePct
+		}
+		if f.paceReason != "" {
+			data["pace_reason"] = f.paceReason
+		}
+	}
+	return data
 }
 
 func writeOK(w http.ResponseWriter, data map[string]any) {
