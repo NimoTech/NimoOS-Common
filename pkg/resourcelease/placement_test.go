@@ -147,6 +147,14 @@ func placementPuts(f *leasetest.FakeCore) []leasetest.Recorded {
 	return placementReqs(f, http.MethodPut)
 }
 
+// bothParked waits until the registration loop and the long-poll loop both
+// sleep on clk (during an outage neither has a request in flight), so the
+// next Advance reaches a registration timer armed no later than now.
+func bothParked(t *testing.T, clk *rl.FakeClockForTest) {
+	t.Helper()
+	eventually(t, 2*time.Second, func() bool { return clk.Waiters() >= 2 }, "the placement loops did not both wait on the clock")
+}
+
 // stepClock advances clk by step until total has passed, waiting before each
 // step until some loop is parked on the clock (so every timer is armed
 // against the time it was meant for).
@@ -675,6 +683,14 @@ func TestPlacementNPUCapRejectedWithCode(t *testing.T) {
 func TestPlacementCoreDownWarnsOncePerOutage(t *testing.T) {
 	f := leasetest.New(t)
 	opts := photosOpts(f)
+	// No keep-alive: f.Down cuts the open long-poll, but the fake server
+	// keeps listening at its old address, and net/http silently replays an
+	// idempotent GET whose reused connection was closed. The replay reached
+	// the still-listening server and parked the long-poll loop in a real-time
+	// long-poll for the whole fake outage, so which loops waited on the fake
+	// clock depended on the transport. A fresh connection per request is
+	// not replayed: the cut long-poll fails as it would on a real outage.
+	opts.HTTPClient = &http.Client{Timeout: 35 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
 	logs := observed(&opts)
 	c := newClient(t, opts)
 	t.Cleanup(func() { c.Close(context.Background()) })
@@ -702,6 +718,12 @@ func TestPlacementCoreDownWarnsOncePerOutage(t *testing.T) {
 		t.Fatalf("%d warnings in one 12 min outage, want 1: %+v", n, placementLogs(logs, zapcore.WarnLevel))
 	}
 
+	// Recovery is only seen by the next registration (the long-poll answers
+	// 204). stepClock advances as soon as any one loop waits on the clock,
+	// so a registration still in flight from the outage would re-arm its
+	// 20 s timer after part of the window was already stepped, and the
+	// window would end before it fires. Let both loops park first.
+	bothParked(t, clk)
 	f.Down(false)
 	stepClock(t, clk, 21*time.Second, time.Second)
 	eventually(t, 2*time.Second, func() bool { return back() == 1 }, "recovery not logged")
@@ -712,6 +734,7 @@ func TestPlacementCoreDownWarnsOncePerOutage(t *testing.T) {
 	if n := warns(); n != 2 {
 		t.Fatalf("%d warnings in two outages, want 2", n)
 	}
+	bothParked(t, clk)
 	f.Down(false)
 	stepClock(t, clk, 21*time.Second, time.Second)
 	eventually(t, 2*time.Second, func() bool { return back() == 2 }, "second recovery not logged")
