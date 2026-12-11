@@ -83,6 +83,49 @@ def reviewed_commit(body, sha):
     return bool(found and matches(found.group(1), sha))
 
 
+def rereview_state(summary_body, sha):
+    """Classify Codex's own summary state for its latest review of this exact head.
+
+    Automatic re-reviews of an unchanged head (for example when a draft is
+    marked ready) may only edit the summary comment, without a verdict of their
+    own. Returns "clean", "findings", "running", or None when nothing can be
+    proven; only an unambiguous, fully clean state for the current head is "clean".
+    """
+    found = re.findall(r"<!--\s*codex-review-state:v1\s+(\{.*?\})\s*-->", public_body(summary_body), re.S)
+    if len(found) != 1:
+        return None
+    try:
+        state = json.loads(found[0])
+    except ValueError:
+        return None
+    code = state.get("code_review") if isinstance(state, dict) else None
+    security = state.get("security_review") if isinstance(state, dict) else None
+    if not isinstance(code, dict) or not isinstance(security, dict):
+        return None
+    if code.get("commit_sha") != sha or code.get("status") != "completed":
+        return None
+    if code.get("has_any_findings") is True or code.get("has_unresolved_findings") is True:
+        return "findings"
+    if code.get("has_any_findings") is not False or code.get("has_unresolved_findings") is not False:
+        return None
+    # Only an empty security commit is unrelated; any other value that may name
+    # this head must be a completed review without unresolved findings.
+    security_sha = security.get("commit_sha")
+    if security_sha is None or security_sha == "":
+        return "clean"
+    if not isinstance(security_sha, str) or not re.fullmatch(r"[0-9a-fA-F]{7,40}", security_sha):
+        return None
+    if not matches(security_sha.lower(), sha):
+        return "clean"
+    if security.get("status") == "running":
+        return "running"
+    if security.get("status") != "completed":
+        return None
+    if security.get("has_unresolved_findings") is True:
+        return "findings"
+    return "clean" if security.get("has_unresolved_findings") is False else None
+
+
 def priority(body):
     levels = re.findall(r"\[P([0-3])\]|\bP([0-3])\s+Badge\b|priority[-_]P([0-3])\b|/badge/P([0-3])-",
                         public_body(body), re.I)
@@ -168,7 +211,8 @@ def decision(pr, reviews, comments, threads, reactions=()):
     if not summaries:
         return "pending", "Awaiting a Codex review or a named human approval."
     summary = max(summaries, key=lambda c: (stamp(c.get("updated_at", c["created_at"])), c["id"]))
-    row = next((line for line in public_body(summary["body"]).splitlines()
+    # Codex now wraps the whole summary, table included, in <details>.
+    row = next((line for line in (summary["body"] or "").splitlines()
                 if re.match(r"^\|\s*.*\*\*Code Review\*\*\s*\|", line)), "")
     columns = row.split("|")
     if len(columns) < 5:
@@ -215,13 +259,30 @@ def decision(pr, reviews, comments, threads, reactions=()):
     completion = re.search(r'datetime="([^"]+)"', columns[2])
     if completion and stamp(completion.group(1)) <= last_request(comments, CODEX):
         return "pending", "The completed review predates the latest review request."
+    rereviewed = False
     if not completion or abs(stamp(completion.group(1)) - result_at) > 10:
-        return "pending", "Codex completion and verdict do not identify the same review."
+        if not completion or stamp(completion.group(1)) < result_at:
+            return "pending", "Codex completion and verdict do not identify the same review."
+        # A later review of this head completed without a verdict of its own.
+        # Reuse the earlier verdict only if Codex's state shows that later
+        # review found nothing; otherwise no further event will clear it.
+        # These reasons go only to check output and logs, never to comments.
+        hint = " comment @codex review on the PR for a fresh verdict, or ask a named maintainer to approve."
+        later = rereview_state(summary["body"], sha)
+        if later == "running":
+            return "pending", "A Codex security review of the current commit is still running."
+        if later == "findings":
+            return "failure", "Codex's latest review of this commit reports findings without a verdict;" + hint
+        if later != "clean":
+            return "failure", "Codex's latest review of this commit cannot be proven free of findings;" + hint
+        rereviewed = True
     native_threads = [t for t in threads if gql_bot(t["author"], CODEX)
                       and t.get("commit_id") == sha]
     if any(priority(t["body"]) not in {2, 3} for t in native_threads):
         return "failure", "Codex has blocking or unclassified findings on the current commit."
     if result_body.startswith("Codex Review: Didn't find any major issues."):
+        if rereviewed:
+            return "success", "Codex re-reviewed the current commit without findings after a clean verdict."
         return "success", "Codex completed the current-commit review without blocking findings."
     nonblocking_threads = native_threads and all(priority(t["body"]) in {2, 3} for t in native_threads)
     suggestions = (result_body.startswith("Codex Review: Here are some suggestions.")
@@ -416,12 +477,13 @@ class GitHub:
         for comment in comments:
             if not bot(comment["user"], CODEX):
                 continue
-            body = public_body(comment.get("body"))
+            body = comment.get("body") or ""
             if body.startswith("<!-- codex-pull-request-review-summary -->"):
+                # The whole summary may be inside <details>, as in decision().
                 row = next((line for line in body.splitlines() if "**Code Review**" in line), "")
                 found = re.search(TICK + r"([0-9a-f]{7,40})" + TICK, row)
             else:
-                found = re.search(r"\*\*Reviewed commit:\*\*\s*" + TICK + r"([0-9a-f]{7,40})" + TICK, body)
+                found = re.search(r"\*\*Reviewed commit:\*\*\s*" + TICK + r"([0-9a-f]{7,40})" + TICK, public_body(body))
             if found and matches(found.group(1), sha):
                 short = found.group(1)
                 if short not in resolved:
