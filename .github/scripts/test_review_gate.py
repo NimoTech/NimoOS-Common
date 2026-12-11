@@ -47,6 +47,12 @@ class GatePolicyTests(unittest.TestCase):
     def test_actual_native_clear_result_passes(self):
         self.assertEqual(self.state(cs=clean()), "success")
 
+    def test_summary_wrapped_in_details_passes(self):
+        cs = clean()
+        marker, table = cs[0]["body"].split("\n", 1)
+        cs[0]["body"] = marker + "\n\n<details>\n<summary><strong>Codex Review Summary</strong></summary>\n\n" + table + "\n</details>"
+        self.assertEqual(self.state(cs=cs), "success")
+
     def test_completed_alone_never_passes(self):
         self.assertEqual(self.state(cs=clean()[:1]), "pending")
 
@@ -199,7 +205,9 @@ class GatePolicyTests(unittest.TestCase):
     def test_later_completion_cannot_reuse_old_native_verdict(self):
         cs = clean()
         cs[0]["body"] = cs[0]["body"].replace(TIME, "2026-10-08T10:01:00Z")
-        self.assertEqual(self.state(cs=cs), "pending")
+        # Without Codex's clean state for that later review, the gate concludes
+        # instead of waiting for an event that will never come.
+        self.assertEqual(self.state(cs=cs), "failure")
 
     def test_hold_blocks_both_routes(self):
         p = pr()
@@ -448,6 +456,17 @@ class FinalPublishSecurityTests(unittest.TestCase):
         cs=api.bind_comments(clean(),different)
         p=pr();p['head']['sha']=different
         self.assertEqual(decision(p,[],cs,[])[0],'pending')
+
+    def test_wrapped_summary_is_bound_and_passes_end_to_end(self):
+        api=GitHub.__new__(GitHub)
+        api.repo='owner/repo'
+        api.call=lambda path: {'sha':SHA}
+        cs=clean()
+        marker,table=cs[0]['body'].split('\n',1)
+        cs[0]['body']=marker+'\n\n<details>\n<summary>Codex Review Summary</summary>\n\n'+table+'\n</details>'
+        del cs[0]['verified_commit_id']
+        del cs[1]['verified_commit_id']
+        self.assertEqual(decision(pr(),[],api.bind_comments(cs,SHA),[])[0],'success')
 
     def test_ambiguous_github_commit_resolution_fails_closed(self):
         api=GitHub.__new__(GitHub);api.repo='owner/repo'
@@ -1323,3 +1342,197 @@ class DynamicEpochInitializationTests(unittest.TestCase):
 
     def test_third_invalidation_survives_hidden_initialization_compensation(self):
         self.third_generation_race(initialize=True)
+
+
+class SameHeadRereviewPairingTests(unittest.TestCase):
+    """Shape of PR #254: a manual review posts a clean receipt, then marking the
+    draft ready re-reviews the same head and only edits the summary comment."""
+
+    OLD = "1ffe8ee64e5b9d51198ef90994a58f9bc97a79ed"
+    REQUESTED = "2026-11-26T06:45:38Z"
+    RECEIPT = "2026-11-26T06:47:34Z"
+    RECOMPLETED = "2026-11-26T07:00:19.424156Z"
+
+    def state_marker(self, commit=SHA, status="completed", any_findings=False, unresolved=False, security=None):
+        state = {"code_review": {"commit_sha": commit, "has_any_findings": any_findings,
+                                 "has_unresolved_findings": unresolved, "status": status},
+                 "security_review": security or {"commit_sha": None, "has_any_findings": None,
+                                                  "has_unresolved_findings": None, "status": None}}
+        import json
+        return "<!-- codex-review-state:v1 " + json.dumps(state, separators=(",", ":")) + " -->"
+
+    def summary(self, completed=RECOMPLETED, label="✅ **Completed**", marker=None, login=CODEX):
+        body = "<!-- codex-pull-request-review-summary -->\n" + (self.state_marker() if marker is None else marker)
+        body += "\n\n<details>\n<summary><strong>Codex Review Summary</strong>: ✅ Completed</summary>\n\n"
+        body += "| Review | Status | Commit | Review trigger |\n| --- | --- | --- | --- |\n"
+        body += ("| 📝 **Code Review** | " + label + ' <relative-time datetime="' + completed + '">' + completed
+                 + "</relative-time> | " + TICK + SHA[:7] + TICK + " | Draft marked ready |\n\n</details>")
+        return {"id": 10, "user": user(login), "body": body, "created_at": "2026-11-26T06:38:45Z",
+                "updated_at": "2026-11-26T07:00:20Z", "verified_commit_id": SHA}
+
+    def receipt(self, login=CODEX, commit=SHA, created=RECEIPT):
+        body = ("<!-- codex-review-receipt:v1 -->\n\nCodex Review: Didn't find any major issues. Keep it up!\n\n"
+                "**Reviewed commit:** " + TICK + commit[:10] + TICK
+                + "\n\n<details> <summary>About Codex in GitHub</summary></details>")
+        return {"id": 12, "user": user(login), "body": body, "created_at": created, "updated_at": created,
+                "verified_commit_id": commit}
+
+    def request(self, created, id=11):
+        return {"id": id, "user": user("leihaowen"), "author_association": "MEMBER",
+                "body": "@codex review", "created_at": created, "updated_at": created}
+
+    def evidence(self, summary=None, receipt=None, extra_comments=(), reviews=(), threads=()):
+        comments = [self.request("2026-11-26T06:38:26Z", id=9), summary or self.summary(),
+                    self.request(self.REQUESTED), receipt or self.receipt(), *extra_comments]
+        old_review = {"id": 20, "state": "COMMENTED", "commit_id": self.OLD, "submitted_at": "2026-11-26T06:42:08Z",
+                      "user": user(CODEX), "author_association": "NONE",
+                      "body": "<!-- codex-review-receipt:v1 -->\n\n\n### 💡 Codex Review\n\nHere are some automated review suggestions."}
+        reply = {"id": 21, "state": "COMMENTED", "commit_id": SHA, "submitted_at": "2026-11-26T06:45:45Z",
+                 "user": user("leihaowen"), "author_association": "MEMBER", "body": ""}
+        old_thread = {"author": {"login": "chatgpt-codex-connector", "__typename": "Bot"},
+                      "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub> Rebind",
+                      "commit_id": self.OLD}
+        return [old_review, reply, *reviews], comments, [old_thread, *threads]
+
+    def decide(self, p=None, **kwargs):
+        rs, cs, ts = self.evidence(**kwargs)
+        return decision(p or pr("leihaowen"), rs, cs, ts)
+
+    UNPROVEN = "Codex's latest review of this commit cannot be proven free of findings;"
+    FINDINGS = "Codex's latest review of this commit reports findings without a verdict;"
+    SECURITY_RUNNING = ("pending", "A Codex security review of the current commit is still running.")
+
+    def assertBlocked(self, result, prefix, msg=None):
+        self.assertEqual(result[0], "failure", msg)
+        self.assertTrue(result[1].startswith(prefix), (result, msg))
+        self.assertIn("comment @codex review on the PR", result[1], msg)
+
+    # The reported case.
+    def test_clean_rereview_without_receipt_pairs_with_earlier_clean_receipt(self):
+        self.assertEqual(self.decide()[0], "success")
+
+    def test_unprovable_rereview_fails_with_actionable_instruction(self):
+        self.assertBlocked(self.decide(summary=self.summary(marker="")), self.UNPROVEN)
+
+    def test_verdict_newer_than_summary_still_waits_for_the_summary(self):
+        state, reason = self.decide(receipt=self.receipt(created="2026-11-26T07:01:00Z"))
+        self.assertEqual((state, reason), ("pending", "Codex completion and verdict do not identify the same review."))
+
+    # Invariant: a completed review of the head that reported findings blocks.
+    def test_rereview_with_findings_cannot_reuse_earlier_clean_receipt(self):
+        for flags in [(True, True), (True, False), (False, True), (True, None), (None, True)]:
+            marker = self.state_marker(any_findings=flags[0], unresolved=flags[1])
+            self.assertBlocked(self.decide(summary=self.summary(marker=marker)), self.FINDINGS, flags)
+        for flags in [(None, None), (None, False), ("false", "false")]:
+            marker = self.state_marker(any_findings=flags[0], unresolved=flags[1])
+            self.assertBlocked(self.decide(summary=self.summary(marker=marker)), self.UNPROVEN, flags)
+
+    def test_rereview_p1_thread_blocks_despite_clean_state(self):
+        t = thread(1)
+        t["author"] = {"login": "chatgpt-codex-connector", "__typename": "Bot"}
+        self.assertEqual(self.decide(threads=[t])[0], "failure")
+
+    def test_rereview_unclassified_thread_blocks_despite_clean_state(self):
+        t = thread()
+        t.update(author={"login": "chatgpt-codex-connector", "__typename": "Bot"}, body="Something odd")
+        self.assertEqual(self.decide(threads=[t]),
+                         ("failure", "Codex has blocking or unclassified findings on the current commit."))
+
+    def test_rereview_cannot_upgrade_an_earlier_suggestions_verdict(self):
+        r = self.receipt()
+        r["body"] = r["body"].replace("Didn't find any major issues. Keep it up!", "Here are some suggestions.")
+        self.assertEqual(self.decide(receipt=r),
+                         ("failure", "Codex did not provide a no-blocking verdict; review findings or approve manually."))
+
+    def test_rereview_p1_formal_review_blocks_despite_clean_state(self):
+        r = review(CODEX, "COMMENTED", id=30)
+        r.update(submitted_at="2026-11-26T07:00:18Z", body="[P1] Blocking finding on the same head")
+        self.assertEqual(self.decide(reviews=[r])[0], "failure")
+
+    def test_unresolved_security_review_on_head_blocks_fallback(self):
+        for commit in [SHA, SHA[:7], SHA.upper()]:
+            marker = self.state_marker(security={"commit_sha": commit, "has_any_findings": True,
+                                                 "has_unresolved_findings": True, "status": "completed"})
+            self.assertBlocked(self.decide(summary=self.summary(marker=marker)), self.FINDINGS, commit)
+        for security in [{"commit_sha": SHA, "status": "completed", "has_unresolved_findings": None},
+                         {"commit_sha": SHA, "status": "failed", "has_unresolved_findings": False},
+                         {"commit_sha": "not-a-sha", "status": "completed", "has_unresolved_findings": True},
+                         {"commit_sha": 123, "status": "completed", "has_unresolved_findings": True}]:
+            marker = self.state_marker(security=security)
+            self.assertBlocked(self.decide(summary=self.summary(marker=marker)), self.UNPROVEN, security)
+
+    def test_running_security_review_on_head_waits(self):
+        for commit in [SHA, SHA[:10], SHA[:10].upper()]:
+            for flags in [None, False]:
+                marker = self.state_marker(security={"commit_sha": commit, "status": "running",
+                                                     "has_unresolved_findings": flags})
+                self.assertEqual(self.decide(summary=self.summary(marker=marker)), self.SECURITY_RUNNING, (commit, flags))
+
+    def test_security_review_of_another_commit_is_unrelated(self):
+        for commit in [None, "", self.OLD, self.OLD[:7]]:
+            marker = self.state_marker(security={"commit_sha": commit, "status": "completed",
+                                                 "has_unresolved_findings": True})
+            self.assertEqual(self.decide(summary=self.summary(marker=marker))[0], "success", commit)
+
+    def test_missing_security_review_fails_closed(self):
+        import json
+        state = {"code_review": {"commit_sha": SHA, "has_any_findings": False,
+                                 "has_unresolved_findings": False, "status": "completed"}}
+        for extra in [{}, {"security_review": None}]:
+            marker = "<!-- codex-review-state:v1 " + json.dumps({**state, **extra}) + " -->"
+            self.assertBlocked(self.decide(summary=self.summary(marker=marker)), self.UNPROVEN, extra)
+
+    def test_state_commit_must_be_the_exact_full_head(self):
+        for commit in [SHA[:7], SHA[:12], SHA.upper(), SHA + "0"]:
+            marker = self.state_marker(commit=commit)
+            self.assertBlocked(self.decide(summary=self.summary(marker=marker)), self.UNPROVEN, commit)
+
+    def test_malformed_or_duplicated_state_fails_closed(self):
+        for marker in ["<!-- codex-review-state:v1 {not json} -->",
+                       "<!-- codex-review-state:v1 [] -->",
+                       self.state_marker() + "\n" + self.state_marker(any_findings=True, unresolved=True),
+                       self.state_marker(any_findings=True, unresolved=True) + "\n" + self.state_marker()]:
+            self.assertBlocked(self.decide(summary=self.summary(marker=marker)), self.UNPROVEN, marker)
+
+    def test_state_inside_details_is_not_trusted(self):
+        s = self.summary(marker="")
+        s["body"] = s["body"].replace("</details>", self.state_marker() + "</details>")
+        self.assertNotEqual(self.decide(summary=s)[0], "success")
+
+    # Invariant: only Codex bot evidence counts.
+    def test_receipt_from_pr_author_or_member_cannot_pass(self):
+        for login in ["leihaowen", "developer"]:
+            self.assertNotEqual(self.decide(receipt=self.receipt(login=login))[0], "success", login)
+
+    def test_forged_clean_state_from_non_codex_comment_cannot_pass(self):
+        forged = self.summary(login="leihaowen")
+        forged.update(id=13, updated_at="2026-11-26T07:00:30Z")
+        self.assertEqual(self.decide(summary=self.summary(marker=""), extra_comments=[forged])[0], "failure")
+        impostor = self.summary()
+        impostor["user"]["type"] = "User"
+        self.assertNotEqual(self.decide(summary=impostor)[0], "success")
+
+    # Invariant: only evidence about the current head counts.
+    def test_receipt_for_an_older_commit_cannot_pass(self):
+        self.assertNotEqual(self.decide(receipt=self.receipt(commit=self.OLD))[0], "success")
+
+    def test_state_for_another_commit_cannot_pass(self):
+        marker = self.state_marker(commit=self.OLD)
+        self.assertEqual(self.decide(summary=self.summary(marker=marker))[0], "failure")
+
+    def test_new_head_invalidates_the_paired_evidence(self):
+        p = pr("leihaowen")
+        p["head"]["sha"] = "f" * 40
+        self.assertEqual(self.decide(p=p)[0], "pending")
+
+    # Invariant: a running review never passes.
+    def test_running_rereview_cannot_pass(self):
+        self.assertEqual(self.decide(summary=self.summary(label="🔄 **Running** since"))[0], "pending")
+        for status, flags in [("running", None), ("running", False), ("failed", False), (None, False)]:
+            marker = self.state_marker(status=status, any_findings=flags, unresolved=flags)
+            self.assertNotEqual(self.decide(summary=self.summary(marker=marker))[0], "success", (status, flags))
+
+    # A new request after the receipt still waits for its own verdict.
+    def test_new_request_after_receipt_still_waits(self):
+        state, reason = self.decide(extra_comments=[self.request("2026-11-26T06:59:00Z", id=14)])
+        self.assertEqual((state, reason), ("pending", "A new Codex review was requested after the previous verdict."))
