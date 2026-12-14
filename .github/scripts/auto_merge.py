@@ -316,6 +316,22 @@ def unchanged(before, after):
                 == sorted(x["name"] for x in after.get("labels", [])))
 
 
+def differences(before, after):
+    """The compared fields that differ between two snapshots, for the log."""
+    def view(pr):
+        return {"state": pr.get("state"), "head": pr.get("head", {}).get("sha"),
+                "base": pr.get("base", {}).get("ref"), "draft": pr.get("draft"),
+                "updated_at": pr.get("updated_at"),
+                "labels": sorted(x["name"] for x in pr.get("labels", [])),
+                "labels_complete": pr.get("labels_complete", True)}
+    old, new = view(before), view(after)
+    return [f"{key}: {old[key]} -> {new[key]}" for key in old if old[key] != new[key]]
+
+
+# How many times one run validates a PR again after unrelated activity moved it.
+REVALIDATIONS = 2
+
+
 class AutoMerge:
     def __init__(self, api, default):
         self.api, self.default = api, default
@@ -351,7 +367,27 @@ class AutoMerge:
         self.graphql(query, {"id": pr["node_id"]})
         return "disabled"
 
-    def sync(self, snapshot, cancelled=False):
+    def moved(self, n, before, after, cancelled, passes):
+        """The PR no longer matches the snapshot that was being validated."""
+        # Say what moved: every such exit used to print the same word.
+        print("PR #" + str(n), "moved during validation:",
+              "; ".join(differences(before, after)) or "no longer eligible")
+        # updated_at also moves for activity that changes nothing a merge depends on (for
+        # example a comment, or a review being recorded a moment late). A real change
+        # (head, base, draft, labels, closed) raises its own event and is left to it.
+        if (not unchanged({**before, "updated_at": after.get("updated_at")}, after)
+                or not eligible(after, self.default)):
+            return "changed"
+        # Nothing validated so far is trusted for the new generation: start again from the
+        # top (gate status, epoch, review decision, both snapshots).
+        if passes < REVALIDATIONS:
+            return self.sync({"number": n}, cancelled, passes + 1)
+        # Still moving. No event is guaranteed to bring this PR back, so ask for the
+        # bounded retry instead of leaving a ready PR unmerged.
+        self.retry_needed.add(n)
+        return "still_changing"
+
+    def sync(self, snapshot, cancelled=False, passes=0):
         n = snapshot["number"]
         pr = self.api.call(f"repos/{self.api.repo}/pulls/{n}")
         if not eligible(pr, self.default):
@@ -361,7 +397,7 @@ class AutoMerge:
                 self.disable(pr)
                 raise RuntimeError("Auto-merge was registered again during validation; retry required.")
             self.disable(pr)
-            return self.sync(pr, cancelled=True)
+            return self.sync(pr, cancelled=True, passes=passes)
         sha = pr["head"]["sha"]
         # A passing status must be ours, must refer to this head, and must still
         # belong to the event that just validated it. No native summary shortcut.
@@ -385,14 +421,14 @@ class AutoMerge:
             return "changed"
         current = self.api.call(f"repos/{self.api.repo}/pulls/{n}")
         if not unchanged(pr, current) or not eligible(current, self.default):
-            return "changed"
+            return self.moved(n, pr, current, cancelled, passes)
         self.api.assert_current_epoch(sha)
         if info.get("autoMergeRequest"):
             if cancelled:
                 self.disable({**current, "node_id": info["id"], "auto_merge": info["autoMergeRequest"]})
                 raise RuntimeError("Auto-merge was registered again during validation; retry required.")
             self.disable({**current, "node_id": info["id"], "auto_merge": info["autoMergeRequest"]})
-            return self.sync(current, cancelled=True)
+            return self.sync(current, cancelled=True, passes=passes)
         if info.get("mergeStateStatus") in {"CLEAN", "UNSTABLE", "BEHIND"}:
             # GitHub does not offer auto-merge registration for an immediately
             # mergeable PR. Use the ordinary, SHA-bound merge endpoint instead.
@@ -430,7 +466,7 @@ class AutoMerge:
                 self.disable(current)
                 return "changed"
             if not unchanged(pr, current) or not eligible(current, self.default):
-                return "changed"
+                return self.moved(n, pr, current, cancelled, passes)
             self.api.assert_current_epoch(sha)
             state, _ = checked_decision(self.api, current)
             if state != "success":
@@ -443,7 +479,7 @@ class AutoMerge:
                 self.disable(final)
                 return "changed"
             if not unchanged(current, final) or not eligible(final, self.default):
-                return "changed"
+                return self.moved(n, current, final, cancelled, passes)
             if not candidate_ok or (policy_changed and
                     current.get("_candidate_base") != final.get("base_tip")):
                 return "waiting_for_candidate_policy_tests"

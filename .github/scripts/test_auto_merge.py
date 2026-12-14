@@ -6,7 +6,7 @@ import tempfile
 import os
 from unittest.mock import patch
 
-from auto_merge import AutoMerge, MergeGitHub, changes_policy, eligible, run
+from auto_merge import AutoMerge, MergeGitHub, changes_policy, differences, eligible, run
 from review_gate import BRIDGE, BRIDGE_ID, CODEX, SupersededEvaluation
 from test_review_gate import SHA, clean, pr, review, thread
 
@@ -247,13 +247,162 @@ class AutoMergeTests(unittest.TestCase):
     def test_metadata_races_do_not_merge(self):
         races = [lambda p: p["head"].update(sha="b" * 40),
                  lambda p: p.update(draft=True), lambda p: p.update(labels=[{"name": "hold"}]),
-                 lambda p: p["base"].update(ref="feature"), lambda p: p.update(state="closed"),
-                 lambda p: p.update(updated_at="2026-10-10T04:01:00Z")]
+                 lambda p: p["base"].update(ref="feature"), lambda p: p.update(state="closed")]
         for race in races:
             api = FakeGitHub()
             api.race = race
-            self.assertEqual(AutoMerge(api, "main").sync(api.pr), "changed")
+            worker = AutoMerge(api, "main")
+            self.assertEqual(worker.sync(api.pr), "changed")
             self.assertFalse(any(c[0].endswith("/merge") for c in api.calls))
+            # A real change is owned by the event it raises: no retry of our own.
+            self.assertEqual(worker.retry_needed, set())
+
+    def test_activity_during_validation_is_revalidated_then_merged(self):
+        # Issue #251: the gate's own approval (or a comment) can still be moving updated_at
+        # while this job validates. Nothing a merge depends on changed, so the new generation
+        # is validated from the top instead of the PR being dropped as "changed".
+        self.api.race = lambda p: p.update(updated_at="2026-10-10T04:01:00Z")
+        decisions = []
+        real = self.api.evidence
+        with patch.object(self.api, "evidence", side_effect=lambda n: decisions.append(n) or real(n)):
+            self.assertEqual(self.worker.sync(self.api.pr), "merged")
+        self.assertEqual(self.mutations(), [("repos/owner/repo/pulls/1/merge", "PUT",
+                                            {"sha": SHA, "merge_method": "squash"})])
+        # The review evidence was read again for the generation that was merged.
+        self.assertGreaterEqual(len(decisions), 3)
+        self.assertEqual(self.worker.retry_needed, set())
+
+    def test_blocking_finding_arriving_with_the_activity_stops_the_merge(self):
+        def race(p):
+            p.update(updated_at="2026-10-10T04:01:00Z")
+            self.api.e["threads"] = [thread(1)]
+        self.api.race = race
+        self.assertEqual(self.worker.sync(self.api.pr), "waiting_for_valid_review")
+        self.assertEqual(self.mutations(), [])
+
+    def test_hold_arriving_after_the_activity_stops_the_merge(self):
+        reads = 0
+        real = self.api.call
+        def call(path, method="GET", payload=None):
+            nonlocal reads
+            if path == "repos/owner/repo/pulls/1" and method == "GET":
+                reads += 1
+                if reads == 2:
+                    self.api.pr["updated_at"] = "2026-10-10T04:01:00Z"
+                if reads == 4:
+                    self.api.pr["labels"] = [{"name": "hold"}]
+                    self.api.pr["updated_at"] = "2026-10-10T04:02:00Z"
+            return real(path, method, payload)
+        with patch.object(self.api, "call", side_effect=call):
+            self.assertEqual(self.worker.sync(self.api.pr), "changed")
+        self.assertEqual(self.mutations(), [])
+        self.assertEqual(self.worker.retry_needed, set())
+
+    def test_activity_during_the_file_read_is_revalidated_then_merged(self):
+        real, bumped = self.api.pages, []
+        def files(path, **kwargs):
+            if path.endswith("/files") and not bumped:
+                bumped.append(1)
+                self.api.pr["updated_at"] = "2026-10-10T04:01:00Z"
+            return real(path, **kwargs)
+        with patch.object(self.api, "pages", side_effect=files):
+            self.assertEqual(self.worker.sync(self.api.pr), "merged")
+        self.assertEqual([m for m in self.mutations() if m[0].endswith("/merge")],
+                         [("repos/owner/repo/pulls/1/merge", "PUT", {"sha": SHA, "merge_method": "squash"})])
+
+    def test_activity_at_the_final_snapshot_is_revalidated_then_merged(self):
+        real, bumped = self.api.final_snapshot, []
+        def final(number):
+            if not bumped:
+                bumped.append(1)
+                self.api.pr["updated_at"] = "2026-10-10T04:01:00Z"
+            return real(number)
+        with patch.object(self.api, "final_snapshot", side_effect=final):
+            self.assertEqual(self.worker.sync(self.api.pr), "merged")
+        self.assertEqual(len([m for m in self.mutations() if m[0].endswith("/merge")]), 1)
+
+    def test_blocking_finding_arriving_at_the_final_snapshot_stops_the_merge(self):
+        # The last evidence read is behind us when this P1 lands. Only the strict comparison
+        # of updated_at notices it: dropping updated_at from unchanged() would merge here.
+        real, landed = self.api.final_snapshot, []
+        def final(number):
+            if not landed:
+                landed.append(1)
+                self.api.e["threads"] = [thread(1)]
+                self.api.pr["updated_at"] = "2026-10-10T04:01:00Z"
+            return real(number)
+        with patch.object(self.api, "final_snapshot", side_effect=final):
+            self.assertEqual(self.worker.sync(self.api.pr), "waiting_for_valid_review")
+        self.assertEqual(self.mutations(), [])
+
+    def test_request_registered_again_after_cancel_and_activity_is_still_an_error(self):
+        # "Cancelled once" must survive the re-validation: registered again means retry,
+        # never a second quiet cancel followed by a merge.
+        self.api.pr["auto_merge"] = {"merge_method": "squash"}
+        reads = 0
+        real = self.api.call
+        def call(path, method="GET", payload=None):
+            nonlocal reads
+            if path == "repos/owner/repo/pulls/1" and method == "GET":
+                reads += 1
+                if reads == 3:
+                    self.api.pr["updated_at"] = "2026-10-10T04:02:00Z"
+                if reads == 4:
+                    self.api.pr["auto_merge"] = {"merge_method": "squash"}
+            return real(path, method, payload)
+        with patch.object(self.api, "call", side_effect=call):
+            with self.assertRaisesRegex(RuntimeError, "registered again"):
+                self.worker.sync(self.api.pr)
+        self.assertFalse(any(c[0].endswith("/merge") for c in self.api.calls))
+        self.assertIsNone(self.api.pr["auto_merge"])
+
+    def test_log_names_what_moved(self):
+        before = {**self.api.pr}
+        after = {**copy.deepcopy(self.api.pr), "updated_at": "2026-10-10T04:01:00Z", "labels": [{"name": "hold"}]}
+        self.assertEqual(differences(before, after),
+                         ["updated_at: 2026-10-10T04:00:00Z -> 2026-10-10T04:01:00Z", "labels: [] -> ['hold']"])
+        self.assertEqual(differences(before, {"number": 1, "state": "closed"})[0], "state: open -> closed")
+
+    def test_pr_that_keeps_moving_is_not_merged_and_gets_a_bounded_retry(self):
+        stamp = 0
+        real = self.api.call
+        def call(path, method="GET", payload=None):
+            nonlocal stamp
+            if path == "repos/owner/repo/pulls/1" and method == "GET":
+                stamp += 1
+                self.api.pr["updated_at"] = f"2026-10-10T04:{stamp:02d}:00Z"
+            return real(path, method, payload)
+        with patch.object(self.api, "call", side_effect=call):
+            self.assertEqual(self.worker.sync(self.api.pr), "still_changing")
+        self.assertEqual(self.mutations(), [])
+        self.assertEqual(self.worker.retry_needed, {1})
+        # Bounded: three validations of two reads each, not an endless loop.
+        self.assertLessEqual(stamp, 6)
+
+    def test_still_changing_schedules_only_bounded_followup(self):
+        stamp = 0
+        real = self.api.call
+        def call(path, method="GET", payload=None):
+            nonlocal stamp
+            if path == "repos/owner/repo/pulls/1" and method == "GET":
+                stamp += 1
+                self.api.pr["updated_at"] = f"2026-10-10T04:{stamp % 60:02d}:{stamp // 60:02d}Z"
+            return real(path, method, payload)
+        for attempt in [0, 3]:
+            self.api.calls.clear()
+            with tempfile.NamedTemporaryFile(mode="w+") as f:
+                json.dump({"repository": {"default_branch": "main"}, "inputs": {"auto_merge_retry": str(attempt)}}, f); f.flush()
+                with patch.dict(os.environ, {"GITHUB_EVENT_PATH": f.name, "NIMO_GATE_BOOTSTRAP_NUMBERS": "[1]"}), \
+                     patch("auto_merge.MergeGitHub", return_value=self.api), patch("auto_merge.time.sleep"), \
+                     patch.object(self.api, "call", side_effect=call):
+                    if attempt == 3:
+                        with self.assertRaisesRegex(RuntimeError, "bounded retries"):
+                            run()
+                    else:
+                        run()
+            retries = [c for c in self.api.calls if c[0] == "retry"]
+            self.assertEqual(len(retries), int(attempt == 0))
+            self.assertFalse(any(c[0].endswith("/merge") for c in self.api.calls))
 
     def test_preexisting_request_can_merge_only_after_fresh_validation(self):
         self.api.info.update(mergeStateStatus="BLOCKED", autoMergeRequest={"mergeMethod": "SQUASH"})
