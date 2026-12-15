@@ -1,0 +1,449 @@
+{
+  "schema": 1,
+  "about": [
+    "Shared path-verdict cases for the system-disk policy (plan 2.5).",
+    "Master copy: leihaowen/nimo_os_docs docs/design/nas-0120/sysdisk_cases.json. NimoOS-AI (agent/tests/sysdisk_cases.json, run by agent/tests/test_sysdisk.py) and NimoOS-Common (the N-003 tests) each keep an identical copy: change the master first, then copy the same file to both.",
+    "Every path is virtual: a test builds `fs` under a scratch root, and each object is on the mount of its longest `mounts` prefix. The device a case gives is that mount's (the third column of mountinfo), never the object's own st_dev: plan 2.1 as changed on 12-11 (N-001 draft, method one).",
+    "Device numbers are made up; they are not any real machine's.",
+    "fs.symlinks maps a link to its target (absolute targets are virtual paths). fs.noperm lists directories made unreadable (mode 000); skip those paths when running as root. fs.loops lists link pairs that point at each other.",
+    "A test writes a full v1 profile from a case's `profile`: version 1, status \"ok\", hide_system_disk = hidden, has_data_volume (true when not given), system_disk.devs = the top-level system_devs, system_disk.block_devices = [\"/dev/sdx\"], data_volumes = [], user_volume_devs.mount_devs = user_volume_devs (when not given: [\"251:1\", \"252:1\"] on a hidden device, [] otherwise), and removable_volumes, unsupported_mounts and anchors_on_system_disk empty. On a hidden device all seven lists must be present, and system_disk.devs and .block_devices must not be empty.",
+    "On a hidden device the profile must carry user_volume_devs.mount_devs (the positive list; [] = no usable volume); without it the policy is unavailable (plan 7 #11).",
+    "profile_variants (case 10) names a broken profile instead of `profile`: missing (no file), not_json, unknown_version (version 99), missing_field (a hidden profile without has_data_volume), status_error (status is not \"ok\").",
+    "python_only cases exercise open_read_file (a swap between the check and the open) and are run by dedicated Python tests; Go skips them.",
+    "expect is the verdict; expect_code, when given, is the code Python's Denied carries (Common reports the same code). expect_common, when given, is Common's verdict for that case and replaces expect there; expect_code is then checked by Python only. Common judges by the mount alone, without the /DATA, /media, /mnt scope Python adds (cases 8 and 9: \"system_disk\"), and on a device that does not hide its system disk it allows every valid absolute path, a system partition mounted separately below /media or /mnt included, which Python refuses (plan 7 #9): such a case gives expect_common \"allowed\". Common takes no base path and refuses a relative path on every device: a case with a relative path where the system disk is not hidden is python_only or gives expect_common.",
+    "Both sides agree on these (checked with Go on 12-14): a mount listed in unsupported_mounts (a MergerFS pool) is outside_storage, with no code of its own (Common's internal reason is unsupported_mount); a hidden device's profile needs all seven lists, system_disk.devs and .block_devices non-empty; a mount table that cannot be read is unavailable; an object whose mount is not in the table is outside_storage."
+  ],
+  "system_devs": [
+    "0:240",
+    "250:1",
+    "250:3",
+    "250:6",
+    "250:7",
+    "250:8"
+  ],
+  "base_mounts": {
+    "/": "0:240",
+    "/DATA": "250:8",
+    "/media/root-ro": "250:3",
+    "/media/root-rw": "250:7",
+    "/mnt/metadata": "250:6"
+  },
+  "cases": [
+    {
+      "id": 1,
+      "name": "not hidden, any path",
+      "profile": {
+        "hidden": false,
+        "has_data_volume": false
+      },
+      "mounts": {},
+      "fs": {
+        "files": [
+          "/DATA/Documents/a.txt"
+        ]
+      },
+      "paths": [
+        "/DATA/Documents/a.txt",
+        "/DATA/new/thing"
+      ],
+      "expect": "allowed"
+    },
+    {
+      "id": 2,
+      "name": "hidden, no volume, /DATA/Documents/a.txt",
+      "profile": {
+        "hidden": true,
+        "has_data_volume": false,
+        "user_volume_devs": []
+      },
+      "mounts": {},
+      "fs": {
+        "files": [
+          "/DATA/Documents/a.txt"
+        ]
+      },
+      "paths": [
+        "/DATA/Documents/a.txt"
+      ],
+      "expect": "system_disk",
+      "expect_code": "no_data_volume"
+    },
+    {
+      "id": 3,
+      "name": "hidden, volume, /DATA/Documents is a link to the volume",
+      "profile": {
+        "hidden": true,
+        "has_data_volume": true,
+        "user_volume_devs": [
+          "251:1"
+        ]
+      },
+      "mounts": {
+        "/media/vol1": "251:1"
+      },
+      "fs": {
+        "files": [
+          "/media/vol1/Documents/a.txt"
+        ],
+        "symlinks": {
+          "/DATA/Documents": "/media/vol1/Documents"
+        }
+      },
+      "paths": [
+        "/DATA/Documents",
+        "/DATA/Documents/a.txt",
+        "/DATA/Documents/new.txt"
+      ],
+      "expect": "allowed"
+    },
+    {
+      "id": 4,
+      "name": "hidden, volume, a missing tail under the volume",
+      "profile": {
+        "hidden": true,
+        "has_data_volume": true,
+        "user_volume_devs": [
+          "251:1"
+        ]
+      },
+      "mounts": {
+        "/media/vol1": "251:1"
+      },
+      "fs": {
+        "dirs": [
+          "/media/vol1"
+        ]
+      },
+      "paths": [
+        "/media/vol1/new/dir/file"
+      ],
+      "expect": "allowed"
+    },
+    {
+      "id": 5,
+      "name": "hidden, volume unplugged: /media/vol1 is a bare directory on the root mount",
+      "profile": {
+        "hidden": true,
+        "has_data_volume": true,
+        "user_volume_devs": []
+      },
+      "mounts": {},
+      "fs": {
+        "dirs": [
+          "/media/vol1"
+        ]
+      },
+      "paths": [
+        "/media/vol1/x"
+      ],
+      "expect": "system_disk",
+      "expect_code": "system_disk"
+    },
+    {
+      "id": 6,
+      "name": "hidden, a system partition below /media",
+      "profile": {
+        "hidden": true,
+        "has_data_volume": true,
+        "user_volume_devs": []
+      },
+      "mounts": {},
+      "fs": {
+        "files": [
+          "/media/root-rw/upper/etc/passwd"
+        ]
+      },
+      "paths": [
+        "/media/root-rw/upper/etc/passwd"
+      ],
+      "expect": "system_disk"
+    },
+    {
+      "id": 7,
+      "name": "hidden, a link on the volume pointing at /DATA/.system_data",
+      "profile": {
+        "hidden": true,
+        "has_data_volume": true,
+        "user_volume_devs": [
+          "251:1"
+        ]
+      },
+      "mounts": {
+        "/media/vol1": "251:1"
+      },
+      "fs": {
+        "dirs": [
+          "/media/vol1",
+          "/DATA/.system_data"
+        ],
+        "symlinks": {
+          "/media/vol1/link": "/DATA/.system_data"
+        }
+      },
+      "paths": [
+        "/media/vol1/link",
+        "/media/vol1/link/new.txt"
+      ],
+      "expect": "system_disk"
+    },
+    {
+      "id": 8,
+      "name": "hidden, outside the three trees",
+      "profile": {
+        "hidden": true,
+        "has_data_volume": true,
+        "user_volume_devs": []
+      },
+      "mounts": {},
+      "fs": {
+        "dirs": [
+          "/tmp",
+          "/opt"
+        ]
+      },
+      "paths": [
+        "/tmp/x",
+        "/opt/y"
+      ],
+      "expect": "outside_storage",
+      "expect_common": "system_disk",
+      "expect_code": "outside_storage"
+    },
+    {
+      "id": 9,
+      "name": "hidden, .. out of /DATA",
+      "profile": {
+        "hidden": true,
+        "has_data_volume": true,
+        "user_volume_devs": []
+      },
+      "mounts": {},
+      "fs": {
+        "files": [
+          "/etc/shadow"
+        ]
+      },
+      "paths": [
+        "/DATA/../etc/shadow",
+        "/DATA/../etc/new"
+      ],
+      "expect": "outside_storage",
+      "expect_common": "system_disk"
+    },
+    {
+      "id": 10,
+      "name": "profile missing, not JSON, unknown version, required field missing, status not ok",
+      "profile_variants": [
+        "missing",
+        "not_json",
+        "unknown_version",
+        "missing_field",
+        "status_error"
+      ],
+      "mounts": {},
+      "fs": {
+        "files": [
+          "/DATA/Documents/a.txt"
+        ]
+      },
+      "paths": [
+        "/DATA/Documents/a.txt"
+      ],
+      "expect": "unavailable",
+      "expect_code": "storage_policy_unavailable"
+    },
+    {
+      "id": 11,
+      "name": "hidden, a USB disk on the positive list",
+      "profile": {
+        "hidden": true,
+        "has_data_volume": false,
+        "user_volume_devs": [
+          "252:1"
+        ]
+      },
+      "mounts": {
+        "/media/usb1": "252:1"
+      },
+      "fs": {
+        "files": [
+          "/media/usb1/a.txt"
+        ]
+      },
+      "paths": [
+        "/media/usb1/a.txt",
+        "/media/usb1/new.txt"
+      ],
+      "expect": "allowed"
+    },
+    {
+      "id": 12,
+      "name": "hidden, positive list, a mount on neither list",
+      "profile": {
+        "hidden": true,
+        "has_data_volume": true,
+        "user_volume_devs": [
+          "251:1"
+        ]
+      },
+      "mounts": {
+        "/media/vol1": "251:1",
+        "/mnt/x": "253:1"
+      },
+      "fs": {
+        "files": [
+          "/mnt/x/y"
+        ]
+      },
+      "paths": [
+        "/mnt/x/y"
+      ],
+      "expect": "outside_storage"
+    },
+    {
+      "id": 13,
+      "name": "hidden, a link loop on the way, or a parent without permission",
+      "profile": {
+        "hidden": true,
+        "has_data_volume": true,
+        "user_volume_devs": [
+          "251:1"
+        ]
+      },
+      "mounts": {
+        "/media/vol1": "251:1"
+      },
+      "fs": {
+        "files": [
+          "/media/vol1/locked/a"
+        ],
+        "loops": [
+          [
+            "/media/vol1/loop1",
+            "/media/vol1/loop2"
+          ]
+        ],
+        "noperm": [
+          "/media/vol1/locked"
+        ]
+      },
+      "paths": [
+        "/media/vol1/loop1/a",
+        "/media/vol1/locked/a"
+      ],
+      "expect": "outside_storage"
+    },
+    {
+      "id": 14,
+      "name": "hidden, a system-disk file bound into a directory on the volume",
+      "profile": {
+        "hidden": true,
+        "has_data_volume": true,
+        "user_volume_devs": [
+          "251:1"
+        ]
+      },
+      "mounts": {
+        "/media/vol1": "251:1",
+        "/media/vol1/dir/f": "250:8"
+      },
+      "fs": {
+        "files": [
+          "/media/vol1/dir/f"
+        ]
+      },
+      "paths": [
+        "/media/vol1/dir/f"
+      ],
+      "expect": "system_disk"
+    },
+    {
+      "id": 15,
+      "name": "hidden, .. after a missing component",
+      "profile": {
+        "hidden": true,
+        "has_data_volume": true,
+        "user_volume_devs": [
+          "251:1"
+        ]
+      },
+      "mounts": {
+        "/media/vol1": "251:1"
+      },
+      "fs": {
+        "dirs": [
+          "/media/vol1"
+        ]
+      },
+      "paths": [
+        "/media/vol1/missing/../x"
+      ],
+      "expect": "outside_storage"
+    },
+    {
+      "id": 16,
+      "name": "hidden, .. after a link into the system disk climbs from the link's target",
+      "profile": {
+        "hidden": true,
+        "has_data_volume": true,
+        "user_volume_devs": [
+          "251:1"
+        ]
+      },
+      "mounts": {
+        "/media/vol1": "251:1"
+      },
+      "fs": {
+        "dirs": [
+          "/media/vol1",
+          "/DATA/.system_data/dir"
+        ],
+        "symlinks": {
+          "/media/vol1/link": "/DATA/.system_data/dir"
+        }
+      },
+      "paths": [
+        "/media/vol1/link/../x"
+      ],
+      "expect": "system_disk"
+    },
+    {
+      "id": 17,
+      "name": "after the check, before the open: the file becomes a link to the system disk",
+      "python_only": true,
+      "expect": "denied_at_open"
+    },
+    {
+      "id": 18,
+      "name": "after the check, before the open: a system-disk file is bound over the file",
+      "python_only": true,
+      "expect": "denied_at_open"
+    },
+    {
+      "id": 19,
+      "name": "the leaf is a FIFO",
+      "python_only": true,
+      "expect": "denied_at_open"
+    },
+    {
+      "id": 20,
+      "name": "hidden, volume unplugged: x was written to the root mount meanwhile (an overlay file reports another st_dev; its mount is the root's)",
+      "profile": {
+        "hidden": true,
+        "has_data_volume": true,
+        "user_volume_devs": []
+      },
+      "mounts": {},
+      "fs": {
+        "files": [
+          "/media/vol1/x"
+        ]
+      },
+      "paths": [
+        "/media/vol1/x"
+      ],
+      "expect": "system_disk",
+      "expect_code": "system_disk"
+    }
+  ]
+}
